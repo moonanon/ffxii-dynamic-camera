@@ -1,0 +1,12 @@
+{
+  "floor": 0.24,
+  "ceiling": 0.46,
+  "sway": 14,
+  "intensity": 1.0,
+  "shotSeconds": 18.0,
+  "side": 60,
+  "dolly": 0.9,
+  "lens": 46,
+  "punch": true,
+  "intro": true
+}

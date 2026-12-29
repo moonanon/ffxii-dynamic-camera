@@ -1,0 +1,82 @@
+-- Finds room for the camera. Tries places around the leader with the game's wall check, one after the
+-- other, and moves a shot to an open one when a wall leaves it no room.
+--   place = { angle = degrees from straight behind the leader, eye = position }
+local vec = require("dynamic_battle_camera.vec")
+
+local M = {}
+M.__index = M
+
+local FRAMES_PER_PLACE = 2       -- the game's thread needs time to answer
+local ENOUGH = 3.4               -- metres between the leader and the camera that make a good shot
+local CRAMPED = 0.8              -- share of that below which the shot moves
+local PATIENCE_SECONDS = 0.5     -- a pillar passing by is no reason to move
+local SETTLE_SECONDS = 3         -- between two moves
+local GAIN = 0.5                 -- metres a new place must add
+local TURN_COST = 0.008          -- metres a degree of turning is worth
+
+function M.new() return setmetatable({}, M):reset() end
+
+function M:reset()
+  self.places, self.room, self.index, self.frames, self.sinceMove = {}, {}, 1, 0, SETTLE_SECONDS
+  return self
+end
+
+-- Places must keep their order from call to call.
+function M:aim(places)
+  if #places ~= #self.places then self.room, self.index, self.frames = {}, 1, 0 end
+  self.places = places
+end
+
+-- Call once per frame. `answer` is false when nothing was checked, true when the way was free, or where a
+-- wall stopped it. Returns the next position to check from `pivot`, or nil.
+function M:step(pivot, answer)
+  local place = self.places[self.index]
+  if not place then return nil end
+  if self.frames >= FRAMES_PER_PLACE and self.asked then
+    if answer then
+      self.room[self.index] = vec.distance(self.asked.pivot, answer == true and self.asked.eye or answer)
+    end
+    self.index, self.frames = self.index % #self.places + 1, 0
+    place = self.places[self.index]
+  end
+  if self.frames == 0 then self.asked = { pivot = pivot, eye = place.eye } end
+  self.frames = self.frames + 1
+  return self.asked.eye
+end
+
+-- Metres of room at `angle`, from the places on both sides of it; nil until those were checked.
+function M:roomAt(angle)
+  local below, above
+  for i, place in ipairs(self.places) do
+    if place.angle <= angle and (not below or place.angle > self.places[below].angle) then below = i end
+    if place.angle >= angle and (not above or place.angle < self.places[above].angle) then above = i end
+  end
+  below, above = below or above, above or below
+  local a, b = self.room[below], self.room[above]
+  if not a or not b then return nil end
+  local span = self.places[above].angle - self.places[below].angle
+  return span == 0 and a or vec.mix(a, b, (angle - self.places[below].angle) / span)
+end
+
+-- Sets `shot.turn`, the angle to film from, when the shot has no room at `angle`.
+function M:place(shot, angle, dt)
+  self.sinceMove = self.sinceMove + dt
+  local room = self:roomAt(angle)
+  if not room or room >= CRAMPED * ENOUGH then shot.cramped = 0; return end
+  shot.cramped = (shot.cramped or 0) + dt
+  local fresh = shot.age < 0.3
+  if not fresh and (shot.cramped < PATIENCE_SECONDS or self.sinceMove < SETTLE_SECONDS) then return end
+
+  local best, bestScore
+  for i, place in ipairs(self.places) do
+    local free = math.min(self.room[i] or 0, ENOUGH)
+    local turn = math.abs((place.angle - angle + 180) % 360 - 180)
+    local score = free - TURN_COST * turn
+    if free >= room + GAIN and (not best or score > bestScore) then best, bestScore = place, score end
+  end
+  if not best then return end
+  shot.turn, shot.side, shot.rest, shot.cramped = best.angle, best.angle >= 0 and 1 or -1, 0, 0
+  self.sinceMove = 0
+end
+
+return M
