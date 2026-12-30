@@ -63,6 +63,7 @@ function M:shoulder(native, follow, dt)
   local near = self.settings.exploreDistance
   self.explore:update(self.settings.explore and follow ~= nil, self.rig.speed, dt)
   if self.rig:isSnapping() then self.explore:changeLeader() end
+  self.explore:measure(native.lookAt, self.snapshot, dt)
   self.explore:feel(native.lookAt, not self.shot and self.snapshot or nil, dt)
   local shoulder = self.explore:shoulder(self.rig.heading, native.fov, near)
   if shoulder and follow and not self.shot then
@@ -183,6 +184,7 @@ end
 
 function M:logWeapon(leader)
   local text = leader.ranged == nil and "unknown" or string.format("%s, reaches %.1f m", leader.ranged and "ranged" or "melee", leader.reach)
+  if leader.height then text = text .. string.format("; %.1f high", leader.height) end
   if text ~= self.weapon then self.weapon = text; self.log("leader's weapon: " .. text) end
 end
 
@@ -243,7 +245,7 @@ function M:sample()
   self:watchTrouble(snapshot, elapsed)
   self:watchFacing(snapshot)
   if self.director:takePunch() and self.settings.punch then self.rig:punch(math.min(self.settings.intensity, 1)) end
-  if not before and self.shot and self.settings.intro and self:facesLarge() then self.introWait = INTRO_WAIT_SECONDS end
+  if not before and self.shot and not self.director.resumed and self.settings.intro and self:facesLarge() then self.introWait = INTRO_WAIT_SECONDS end
   if self.shot then
     self.scout:watchReach(self.shot, self.rig.reach)
     local goal = framing.compose(self.shot, snapshot, self.settings, self.fov)
@@ -435,6 +437,7 @@ function M:frame(dt)
     self:dropTalk()
     self.rig:cut()
     self.explore:reset()
+    self.sinceSample = SAMPLE_SECONDS  -- the first picture after it needs to know whether the fight goes on
     return
   end
 
@@ -443,13 +446,14 @@ function M:frame(dt)
   local leader = self.observer:leaderMember()
   local swapped = self.leader ~= nil and leader ~= self.leader
   self.leader = leader
-  if swapped or self.sinceSample >= SAMPLE_SECONDS then self:sample() end
+  if swapped or self.director:isHeld() or self.sinceSample >= SAMPLE_SECONDS then self:sample() end
   if self.settings.probe then return end
   if swapped and self.shot then self.rig:glide() end
 
   self:watchLens(native)
   local close = self:conversation(native, dt)
   local engaged = self.shot ~= nil
+  if not self.director:isHeld() then self.rig:arrive(engaged) end
   local follow = self.camera:readFollow()
   if follow then
     self.rig:trackPlayer(native, follow, dt)

@@ -6,6 +6,7 @@ local follow = require("dynamic_battle_camera.follow")
 local spring = require("dynamic_battle_camera.spring")
 local veil = require("dynamic_battle_camera.veil")
 local slope = require("dynamic_battle_camera.slope")
+local stature = require("dynamic_battle_camera.stature")
 
 local M = {}
 M.__index = M
@@ -24,6 +25,9 @@ local SIDE_SECONDS = 0.5
 local CRAMPED, BETTER = 0.7, 0.2 -- share of the way to the camera that is free, and how much more the other side must have
 local PATIENCE_SECONDS, RETURN_SECONDS = 0.5, 4  -- before changing shoulder, and before going back to the usual one
 
+local SIZE_SECONDS = 0.6         -- time constant of stepping back for a large leader
+local MIDDLE = 0.8               -- how high to look at them, against the usual height times their size
+
 local MOST_LIFT = 1.4            -- metres up at most to see over followers
 local SEE = 0.6                  -- metres above the leader's feet: what a follower's head should stay below in the picture
 local LIFT_SECONDS, LOWER_SECONDS, LOWER_WAIT = 0.5, 1.2, 1.5  -- time constants, and how long the way is clear before going down
@@ -38,13 +42,23 @@ function M.new() return setmetatable({}, M):reset() end
 function M:reset()
   self.weight, self.out, self.outSpeed, self.wanted, self.waited = nil, 1, 0, 1, 0
   self.arrived, self.calm, self.lift, self.liftSpeed, self.lifted, self.clear = true, 0, nil, 0, 0, 0
+  self.size, self.higher = nil, 0
   self.path, self.ground, self.groundSpeed = nil, { x = 0, z = 0 }, { x = 0, z = 0 }
   self.side, self.at, self.sideSpeed, self.cramped, self.free = 1, 1, 0, 0, 0  -- 1 looks over the right shoulder
   return self
 end
 
 -- The picture is on its way to another leader: the height for the followers around them is taken at once behind that.
-function M:changeLeader() self.calm, self.lift = 0, nil end
+function M:changeLeader() self.calm, self.lift, self.size = 0, nil, nil end
+
+-- Steps back and looks higher for a leader larger than a person. The snapshot may be nil.
+function M:measure(pivot, snapshot, dt)
+  if not snapshot then return end
+  local size = stature.of(snapshot.leader)
+  local higher = size > 1 and math.max(MIDDLE * follow.FOCUS * size - (pivot.y - snapshot.leader.position.y), 0) or 0
+  local a = self.size and 1 - math.exp(-dt / SIZE_SECONDS) or 1
+  self.size, self.higher = vec.mix(self.size or size, size, a), vec.mix(self.higher, higher, a)
+end
 
 function M:update(on, speed, dt)
   -- A move that started gently also ends that way.
@@ -80,10 +94,10 @@ local function rise(self, offset) return slope.lift(self.ground, offset, vec.new
 local function shiftFor(self, heading, fov, near, side)
   local offset = follow.offset(heading.yaw, heading.tilt)
   local usual = vec.length(offset)
-  local distance = math.max(usual * vec.mix(near / USUAL, 1, self.out), math.min(usual, NEAREST))
+  local distance = math.max(usual * vec.mix(near / USUAL, 1, self.out), math.min(usual, NEAREST)) * (self.size or 1)
   local aside = side * ASIDE * math.tan(fov / 2) * ASPECT * distance
   local right = vec.new(math.cos(heading.yaw), 0, -math.sin(heading.yaw))
-  return vec.add(vec.scale(offset, distance / usual - 1), vec.scale(right, aside)), offset
+  return vec.add(vec.add(vec.scale(offset, distance / usual - 1), vec.scale(right, aside)), vec.new(0, self.higher, 0)), offset
 end
 
 -- How far up an eye has to go for followers in the picture to stay below the leader's knees. The eye is the one before

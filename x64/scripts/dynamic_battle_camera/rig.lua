@@ -56,6 +56,7 @@ function M:reset()
   self.course, self.runTime, self.turned, self.turnSide = vec.new(0, 0, 0), 0, 0, nil
   self.reach, self.sent, self.punchAge, self.punchSize = 1, nil, nil, 0
   self.reaim, self.leaving = { yaw = 0, pitch = 0 }, false
+  self.fresh, self.straight = false, false
   return self
 end
 
@@ -64,6 +65,14 @@ function M:cut()
   self.weight, self.lens, self.move, self.shown, self.lastLook, self.speed = 0, nil, nil, nil, nil, 0
   self.course, self.runTime = vec.new(0, 0, 0), 0
   self.reach, self.sent = 1, nil
+  self.fresh, self.straight = true, false
+end
+
+-- The first picture after a cut. In a fight the camera is at its place at once: the picture was cut anyway, and the way there
+-- from the game's own place can lead through a large enemy.
+function M:arrive(engaged)
+  if self.fresh and engaged and self.goal then self.weight, self.straight = 1, true end
+  self.fresh = false
 end
 
 function M:aim(goal) self.goal = goal end
@@ -294,6 +303,12 @@ function M:steer(follow, engaged, dt, comeRound)
     return self.goal.yaw % TAU, vec.clamp(self.goal.tilt, 0, 1)
   end
 
+  if self.straight and engaged and self.goal and self.goal.yaw and self:isFree() then
+    self.nativeTilt, self.swing, self.tiltSpeed = self.nativeTilt or tilt, 0, 0
+    self.heading = { yaw = self.goal.yaw % TAU, tilt = vec.clamp(self.goal.tilt, 0, 1) }
+    return self.heading.yaw, self.heading.tilt
+  end
+
   local home = self.home
   if home then
     home.left = home.left - dt
@@ -399,10 +414,19 @@ function M:pose(native, engaged, dt, blocked, shoulder)
   end
 
   local goal, ease = self.goal, self:isFree() and 1 or 0.25
+  local own = goal.own or 0
   local w = self.weight * self.weight * (3 - 2 * self.weight)
   local base = self:base(native, math.max(w, shoulder and shoulder.weight or 0), shoulder and shoulder.lift * (1 - w))
   local forward = vec.sub(native.lookAt, base)
   local behind = vec.new(-forward.x, 0, -forward.z)
+  local straight = on and self.straight
+  self.straight = false
+  if straight then
+    local still, ground = vec.new(0, 0, 0), goal.ground or { x = 0, z = 0 }
+    self.lens = { pan = still, push = 0, fov = goal.fov, back = 0, shift = vec.scale(goal.shift, ease), ground = vec.new(ground.x, 0, ground.z),
+                  speed = { pan = still, push = 0, fov = 0, back = 0, shift = still, ground = still } }
+    self.lens.back = math.max(own + (goal.back - own) * ease, self:stepOut(base, behind))
+  end
   local stepped = self.lens and self.lens.back * w / math.max(vec.length(behind), 1e-3) or 0
   local eye = vec.add(base, vec.scale(behind, stepped))
   if self.lens then
@@ -425,11 +449,11 @@ function M:pose(native, engaged, dt, blocked, shoulder)
   end
   local pace, speed = goal.pace or goal.quick and QUICK or goal.gentle and GENTLE or 1, lens.speed
   local turning, moving = LENS_SECONDS * pace, BACK_SECONDS * pace
-  if self:isSnapping() then lens.pan, speed.pan = pan, vec.new(0, 0, 0)
+  if straight or self:isSnapping() then lens.pan, speed.pan = pan, vec.new(0, 0, 0)
   else lens.pan, speed.pan = springVec(lens.pan, speed.pan, pan, dt, turning) end
   lens.push, speed.push = spring(lens.push, speed.push, math.min(goal.push * ease * distance, distance - MIN_EYE_DISTANCE), dt, turning)
   lens.fov, speed.fov = spring(lens.fov, speed.fov, goal.fov, dt, turning)
-  lens.back, speed.back = spring(lens.back, speed.back, math.max(goal.back * ease, self:stepOut(base, behind)), dt, moving)
+  lens.back, speed.back = spring(lens.back, speed.back, math.max(own + (goal.back - own) * ease, self:stepOut(base, behind)), dt, moving)
   local ground = goal.ground or { x = 0, z = 0 }
   lens.ground, speed.ground = springVec(lens.ground, speed.ground, { x = ground.x, y = 0, z = ground.z }, dt, moving)
   lens.shift, speed.shift = springVec(lens.shift, speed.shift, vec.scale(goal.shift, ease), dt, moving)

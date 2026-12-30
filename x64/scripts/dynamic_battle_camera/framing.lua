@@ -12,6 +12,7 @@
 local vec = require("dynamic_battle_camera.vec")
 local follow = require("dynamic_battle_camera.follow")
 local slope = require("dynamic_battle_camera.slope")
+local stature = require("dynamic_battle_camera.stature")
 
 local M = {}
 
@@ -77,6 +78,7 @@ local CROWD_NEAR, CROWD_FAR = 20, 100  -- among many enemies, any angle from beh
 local RAISED = 0.75                    -- height over a large crowd or in a tight spot
 local CROWD_SEEN, CROWD_BACK = 8, 4    -- metres: enemies this near the leader should fit, stepping back at most this far for it
 local CALM_SWAY = 0.35                 -- share of the usual pan with a large enemy; the slow move in and out stops
+local LARGE_LEADER_RAISE = 0.3         -- how much of the way up the camera goes for a leader twice as tall as a person
 local BESIDE_RAISE, BESIDE_EDGE = 0.4, 0.55  -- beside a giant: how much of the way up the camera goes, and LEADER_EDGE then
 local LEADER_EDGE = 0.8                -- share of half the picture's width the leader may stand from the middle
 
@@ -136,14 +138,16 @@ end
 local function flat(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2) end
 
 -- 0 to 1: how much the leader is within reach of a giant, whose head and neck stick out past them.
-local function besideGiant(leader, target)
+-- A leader who is large themselves is not hidden by it.
+local function besideGiant(leader, target, size)
+  if stature.isLarge(size or 1) then return 0 end
   local radius = target.radius or 0
   return vec.clamp((radius - GIANT) / (GIANT_FULL - GIANT), 0, 1)
     * vec.clamp((radius + REACH - flat(leader, target.position)) / REACH_RAMP, 0, 1)
 end
 
 local function heights(shot, settings, beside)
-  local raise = math.max(shot.raise or 0, BESIDE_RAISE * beside)
+  local raise = math.max(shot.raise or 0, BESIDE_RAISE * beside, LARGE_LEADER_RAISE * math.min((shot.size or 1) - 1, 1))
   if not shot.finale and raise == 0 then return settings end
   local function height(own, finale) return vec.mix(shot.finale and own * finale or own, math.max(own, RAISED), raise) end
   return setmetatable({ floor = height(settings.floor, FINALE_FLOOR), ceiling = height(settings.ceiling, FINALE_CEILING) }, { __index = settings })
@@ -175,7 +179,7 @@ end
 -- Steps back until the pair fits: from side to side, and for a tall enemy from head to foot. `stand` tells
 -- where the camera is, `share` runs from 0 (not tall) to 1. Returns the steps for each, and a
 -- function that gives the height to look at from an eye to see a tall enemy.
-local function fit(stand, leader, target, share, fov)
+local function fit(stand, leader, target, share, fov, leaderHeight)
   local half = fov / 2 * FILL
   local wide = 2 * halfPicture(fov) * SPREAD
   local radius, there = target.radius or ENEMY_RADIUS, target.position
@@ -186,8 +190,9 @@ local function fit(stand, leader, target, share, fov)
     return back
   end
   local function edges(eye)
-    return math.atan(leader.y + WAIST - eye.y, flat(eye, leader)),
-           math.atan(there.y + math.min(target.height or 0, SHOWN_HEIGHT) - eye.y, flat(eye, there))
+    local top = math.atan(there.y + math.min(target.height or 0, SHOWN_HEIGHT) - eye.y, flat(eye, there))
+    if leaderHeight then top = math.max(top, math.atan(leader.y + math.min(leaderHeight, SHOWN_HEIGHT) - eye.y, flat(eye, leader))) end
+    return math.atan(leader.y + WAIST - eye.y, flat(eye, leader)), top
   end
 
   local spread = step(function(eye)
@@ -235,12 +240,13 @@ local function layout(shot, leader, target, settings, turn, angle, sway)
   if toTarget then yaw = toTarget + math.pi + turn + math.rad(angle + sway) end
   local shift = vec.new(0, 0, 0)
   if s.centre then
-    shift = vec.scale(vec.new(apart.x, 0, apart.z), math.min(s.centre, MAX_SHIFT / math.max(distance, 1e-3)) * (1 - besideGiant(leader, target)))
+    shift = vec.scale(vec.new(apart.x, 0, apart.z), math.min(s.centre, MAX_SHIFT / math.max(distance, 1e-3)) * (1 - besideGiant(leader, target, shot.size)))
   end
   local tilt, direction = settings[s.height], yaw or shot.yaw or 0
   local centre = vec.add(vec.add(leader, shift), vec.new(0, follow.FOCUS, 0))
-  local function stand(back) return lifted(vec.add(centre, follow.offset(direction, tilt, back)), shot, leader) end
-  return { yaw = yaw, tilt = tilt, shift = shift, stand = stand }
+  local own = follow.further(tilt, shot.size or 1)
+  local function stand(back) return lifted(vec.add(centre, follow.offset(direction, tilt, own + back)), shot, leader) end
+  return { yaw = yaw, tilt = tilt, shift = shift, stand = stand, own = own }
 end
 
 -- Metres to step back until the enemies around the leader fit from side to side.
@@ -275,7 +281,7 @@ local function clearOfLeader(shot, leader, target, settings, turn, angle)
   while angle < limit do
     local eye = layout(shot, leader, target, settings, turn, shot.side * angle, 0).stand(0)
     local between = math.abs(wrap(heading(eye, target.position) - heading(eye, leader)))
-    if between >= halfWidth(eye, leader, LEADER_RADIUS) + halfWidth(eye, target.position, target.radius or ENEMY_RADIUS) + GAP then
+    if between >= halfWidth(eye, leader, shot.leaderRadius or LEADER_RADIUS) + halfWidth(eye, target.position, target.radius or ENEMY_RADIUS) + GAP then
       return angle
     end
     angle = angle + 1
@@ -300,20 +306,26 @@ function M.openingSide(snapshot, targetId)
   return math.abs(wrap(snapshot.cameraYaw - toTarget - math.pi)) <= math.rad(STAY_SIDE) and view or near
 end
 
--- Whether a large enemy other than the leader's stands in the way of a camera at `eye`, or around it.
+-- Whether a large enemy other than the leader's, or an Esper on their side, stands in the way of a camera at `eye`, or around it.
 local function blocked(eye, snapshot, targetId)
   local leader = snapshot.leader.position
   local dx, dz = leader.x - eye.x, leader.z - eye.z
   local far = math.max(math.sqrt(dx * dx + dz * dz), 1e-3)
-  for _, enemy in ipairs(snapshot.enemies) do
-    if enemy.id ~= targetId and M.isLarge(enemy) then
-      local x, z, radius = enemy.position.x - eye.x, enemy.position.z - eye.z, enemy.radius or ENEMY_RADIUS
-      local along = (x * dx + z * dz) / far
-      if x * x + z * z < (radius + BLOCKED_GAP) ^ 2 then return true end
-      if along > 0 and along < far and math.abs(x * dz - z * dx) / far < radius then return true end
-    end
+  local function inTheWay(actor)
+    if actor.id == targetId or actor.id == snapshot.leader.id or not M.isLarge(actor) then return false end
+    local x, z, radius = actor.position.x - eye.x, actor.position.z - eye.z, actor.radius or ENEMY_RADIUS
+    local along = (x * dx + z * dz) / far
+    return x * x + z * z < (radius + BLOCKED_GAP) ^ 2
+      or along > 0 and along < far and math.abs(x * dz - z * dx) / far < radius
   end
+  for _, enemy in ipairs(snapshot.enemies) do if inTheWay(enemy) then return true end end
+  for _, ally in ipairs(snapshot.party) do if inTheWay(ally) then return true end end
   return false
+end
+
+local function measure(shot, leader)
+  shot.size = stature.of(leader)
+  shot.leaderRadius = stature.isLarge(shot.size) and leader.radius or LEADER_RADIUS
 end
 
 -- The places the camera could film this shot from, for the scout to check. `shows(eye)` tells how much of the
@@ -321,7 +333,8 @@ end
 function M.places(shot, snapshot, settings, fov)
   local leader, target = snapshot.leader.position, find(snapshot.enemies, shot.target)
   local list = {}
-  settings = heights(shot, settings, target and besideGiant(leader, target) or 0)
+  measure(shot, snapshot.leader)
+  settings = heights(shot, settings, target and besideGiant(leader, target, shot.size) or 0)
   if not target or not bearing(leader, target.position) then return list end
   shot.ground = slope.of(snapshot)
   local wide = 2 * halfPicture(math.min(fov or 0.8, math.rad(settings.lens))) * FILL
@@ -329,7 +342,7 @@ function M.places(shot, snapshot, settings, fov)
     local between = math.abs(wrap(heading(eye, target.position) - heading(eye, leader)))
     return math.min(wide / math.max(between, 1e-3), 1)
   end
-  local beside = besideGiant(leader, target)
+  local beside = besideGiant(leader, target, shot.size)
   for _, side in ipairs({ -1, 1 }) do
     for _, place in ipairs(PLACES) do
       if settings.side > 0 or place <= BEHIND_ONLY then
@@ -377,7 +390,7 @@ local function spreadOut(goal, shot, snapshot, target, settings, fov, lens)
   end
   local look = vec.new((low.x + high.x) / 2, floor + WAIST, (low.z + high.z) / 2)
   local shift = vec.new(look.x - leader.x, 0, look.z - leader.z)
-  shift = vec.scale(shift, math.min(1, MAX_SHIFT / math.max(vec.length(shift), 1e-3)) * (1 - besideGiant(leader, target)))
+  shift = vec.scale(shift, math.min(1, MAX_SHIFT / math.max(vec.length(shift), 1e-3)) * (1 - besideGiant(leader, target, shot.size)))
   local tilt = math.max(settings.ceiling, shot.spread.group == "target" and 0 or SPREAD_TILT)
   local centre = vec.add(vec.add(leader, shift), vec.new(0, follow.FOCUS, 0))
   local wide, tall = halfPicture(fov * lens) * SPREAD_EDGE, fov * lens / 2 * SPREAD_EDGE
@@ -391,32 +404,35 @@ local function spreadOut(goal, shot, snapshot, target, settings, fov, lens)
     end
     return true
   end
-  local back = stepOut(goal.body, vec.add(centre, follow.offset(goal.yaw or 0, tilt)), goal.yaw or 0)
+  local own = follow.further(tilt, shot.size)
+  local back = math.max(stepOut(goal.body, vec.add(centre, follow.offset(goal.yaw or 0, tilt)), goal.yaw or 0), own)
   local function stand() return lifted(vec.add(centre, follow.offset(goal.yaw or 0, tilt, back)), shot, leader) end
-  while back < SPREAD_BACK and not fits(stand()) do back = back + BACK_STEP end
+  while back < SPREAD_BACK + own and not fits(stand()) do back = back + BACK_STEP end
   local function aim(eye) return keepLeader(eye, leader, look, wide) end
   goal.tilt, goal.shift, goal.back, goal.push, goal.fov, goal.pan = tilt, shift, back, 0, lens, math.rad(SPREAD_PAN)
+  goal.own = own
   goal.pace, goal.track = SPREAD_PACE, true
   goal.look, goal.aim = aim(stand()), aim
   return goal
 end
 
 -- Changes a shot's goals to a close view of the leader's face, from the side of the picture they are already on.
-local function frontOf(goal, snapshot, target, fov, lens)
+local function frontOf(goal, shot, snapshot, target, fov, lens)
   local leader = snapshot.leader.position
   local toTarget = bearing(leader, target.position)
   if not toTarget then return goal end
-  local centre, angle = vec.add(leader, vec.new(0, follow.FOCUS, 0)), FRONT_ANGLE
+  local centre, angle, own = vec.add(leader, vec.new(0, follow.FOCUS, 0)), FRONT_ANGLE, follow.further(FRONT_TILT, shot.size)
   local side = goal.angle < 0 and -1 or 1
   local function yaw() return toTarget + math.pi + side * math.rad(angle) end
   while angle > FRONT_LEAST
-    and flat(vec.add(centre, follow.offset(yaw(), FRONT_TILT)), target.position) < (target.radius or ENEMY_RADIUS) + 1 do
+    and flat(vec.add(centre, follow.offset(yaw(), FRONT_TILT, own)), target.position) < (target.radius or ENEMY_RADIUS) + 1 do
     angle = angle - 5
   end
-  if (target.radius or 0) > NO_FRONT and besideGiant(leader, target) > 0 then return goal end  -- no room for the camera between the two
-  local height = vec.clamp(snapshot.leader.height or USUAL_HEIGHT, 1.2, 2.2)
+  if (target.radius or 0) > NO_FRONT and besideGiant(leader, target, shot.size) > 0 then return goal end  -- no room for the camera between the two
+  local height = stature.isLarge(shot.size) and snapshot.leader.height or vec.clamp(snapshot.leader.height or USUAL_HEIGHT, 1.2, 2.2)
   local look = vec.add(leader, vec.new(0, FACE * height, 0))
-  goal.yaw, goal.tilt, goal.shift, goal.back, goal.push = yaw(), FRONT_TILT, vec.new(0, 0, 0), 0, FRONT_PUSH
+  goal.yaw, goal.tilt, goal.shift, goal.back, goal.push = yaw(), FRONT_TILT, vec.new(0, 0, 0), own, FRONT_PUSH
+  goal.own = own
   goal.fov, goal.pan, goal.quick = lens * FRONT_FOV, math.rad(SPREAD_PAN), true
   goal.look, goal.aim = look, function() return look end
   return goal
@@ -426,11 +442,12 @@ end
 -- `share` is how much the shot opens up for a tall enemy, which it keeps doing.
 local function closeOn(goal, shot, snapshot, target, share, fov)
   local leader, usual = snapshot.leader.position, goal.aim
-  local chest = vec.add(leader, CHEST)
+  local chest = vec.add(leader, vec.scale(CHEST, shot.size))
   local function at(s)
     local inwards = s * (1 - share)
     local tilt, lens, shift = goal.tilt * (1 - CLOSE_LOW * s), goal.fov * vec.mix(1, CLOSE_FOV, s), vec.scale(goal.shift, 1 - inwards / 2)
-    local back, push = goal.back * (1 - inwards), math.max(goal.push, CLOSE_PUSH * inwards)
+    local own = follow.further(tilt, shot.size)
+    local back, push = own + math.max(goal.back - goal.own, 0) * (1 - inwards), math.max(goal.push, CLOSE_PUSH * inwards)
     local edge = halfPicture(fov * lens) * SPREAD_EDGE
     local function aim(eye)
       local look = keepLeader(eye, target.position, vec.lerp(usual(eye), chest, CLOSE_LOOK * s), edge)
@@ -440,8 +457,8 @@ local function closeOn(goal, shot, snapshot, target, share, fov)
     local look = aim(eye)
     local moved = vec.lerp(eye, look, push)
     local fits = math.abs(wrap(heading(moved, target.position) - heading(moved, leader))) <= 2 * edge
-      and flat(moved, leader) >= CLOSE_LEAST
-    return fits, { tilt = tilt, fov = lens, shift = shift, back = back, push = push, look = look, aim = aim }
+      and flat(moved, leader) >= CLOSE_LEAST * shot.size
+    return fits, { tilt = tilt, fov = lens, shift = shift, back = back, push = push, look = look, aim = aim, own = own }
   end
   local s, fits, close = shot.spread.strength, nil, nil
   repeat
@@ -467,7 +484,8 @@ function M.compose(shot, snapshot, settings, fov)
   local s, leader, target = SHOTS[shot.kind], snapshot.leader.position, find(snapshot.enemies, shot.target)
   if not target then return nil end
   shot.ground = slope.of(snapshot)
-  local beside = besideGiant(leader, target)
+  measure(shot, snapshot.leader)
+  local beside = besideGiant(leader, target, shot.size)
   settings = heights(shot, settings, beside)
   local intensity = settings.intensity
 
@@ -480,7 +498,7 @@ function M.compose(shot, snapshot, settings, fov)
       look = vec.lerp(look, alliesCentre(snapshot), 0.35)
     end
   end
-  look = vec.add(look, CHEST)
+  look = vec.add(look, vec.scale(CHEST, vec.mix(shot.size, 1, s.toTarget)))
 
   local angle = shot.turn
   if shot.crowd then
@@ -509,7 +527,7 @@ function M.compose(shot, snapshot, settings, fov)
   fov = fov or 0.8
   local lens = math.min(fov, math.rad(settings.lens)) / fov  -- never wider than the battle lens
   local share = vec.clamp(((target.height or 0) - LARGE) / (HUGE - LARGE), 0, 1)
-  local spread, tall, lookHeight = fit(place.stand, leader, target, share, fov * lens)
+  local spread, tall, lookHeight = fit(place.stand, leader, target, share, fov * lens, stature.isLarge(shot.size) and snapshot.leader.height)
   local back = math.max((s.centre or shot.crowd) and spread or 0, tall * share)
   if shot.crowd then back = math.max(back, crowdBack(place.stand, snapshot, look, fov * lens)) end
   local body = bodyOf(target)
@@ -550,7 +568,8 @@ function M.compose(shot, snapshot, settings, fov)
     push = (s.push + moveIn) * intensity * (1 - share),
     fov = zoom,
     pan = math.rad(vec.mix(s.pan * intensity, TALL_PAN, share)),
-    back = back,
+    back = place.own + back,
+    own = place.own,           -- the part of it a large leader needs
     shift = place.shift,
     body = body,
     ground = shot.ground,
@@ -558,7 +577,7 @@ function M.compose(shot, snapshot, settings, fov)
     quick = shot.whip ~= nil,
     gentle = shot.opening and not shot.spread and shot.age < GENTLE_SECONDS,
   }
-  if shot.spread and shot.spread.group == "front" then return frontOf(goal, snapshot, target, fov, lens) end
+  if shot.spread and shot.spread.group == "front" then return frontOf(goal, shot, snapshot, target, fov, lens) end
   if shot.spread and shot.spread.group == "cast" then return closeOn(goal, shot, snapshot, target, share, fov) end
   return shot.spread and spreadOut(goal, shot, snapshot, target, settings, fov, lens) or goal
 end

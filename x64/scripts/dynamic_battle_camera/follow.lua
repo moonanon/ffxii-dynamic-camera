@@ -13,6 +13,9 @@ function M.offset(yaw, tilt, back)
   return vec.new(d * math.sin(yaw), height, d * math.cos(yaw))
 end
 
+-- Metres to step back for a leader `size` times as tall as a person, to see them as large as one.
+function M.further(tilt, size) return (2.8 + 6 * tilt) * (size - 1) end
+
 -- Metres to go from `from` in the flat direction (x, z), of length 1, to get out of a circle of `radius` around `centre`.
 function M.wayOut(from, x, z, centre, radius)
   local dx, dz = from.x - centre.x, from.z - centre.z

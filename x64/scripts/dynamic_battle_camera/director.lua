@@ -48,6 +48,7 @@ function M.new(settings)
 end
 
 function M:reset()
+  self.held = false
   self.shot, self.combatTime, self.quietTime, self.lostTime = nil, 0, 0, 0
   self.lastAction, self.leader, self.sinceWhip = nil, nil, WHIP_COOLDOWN
   self.step, self.usualHit, self.lastHp, self.sincePunch, self.punch = 1, nil, nil, PUNCH_COOLDOWN, false
@@ -284,9 +285,24 @@ function M:swingTo(snapshot, target)
   self.shot.whip, self.sinceWhip = WHIP_SECONDS, 0
 end
 
--- Call once per snapshot. `snapshot` is nil when battle state could not be read, which ends the shot at once.
+-- Whether a fight was interrupted by a menu or a scene and may go on after it.
+function M:isHeld() return self.held end
+
+-- Call once per snapshot. `snapshot` is nil when battle state could not be read. That takes the shot away at once, but the
+-- fight goes on where it was if the same enemy is there on the first snapshot after it.
 function M:update(snapshot, dt)
-  if not snapshot then self:reset(); return nil end
+  if not snapshot then
+    if self.shot then self.held = true else self:reset() end
+    return nil
+  end
+  if self.held then
+    if snapshot.inCombat and find(snapshot.enemies, self.shot.target) then
+      self.held, self.shot.spread, self.resumed = false, nil, true
+      return self.shot
+    end
+    self:reset()
+  end
+  self.resumed = false
   if not snapshot.inCombat then
     self.quietTime = self.quietTime + dt
     local short = self.combatTime < SHORT_FIGHT_SECONDS

@@ -757,6 +757,66 @@ local function giant(away, kind, side)
   return state.shown
 end
 
+-- Belias, the smallest Esper, measures 3.5 m; the largest 10.
+test("rig: an Esper who leads is seen whole, no larger than a person would be, with the enemy beside them", function()
+  local function film(kind, side, away, height, enemyHeight, radius)
+    local s = battle(function(b)
+      b.party = { b.party[1], b.party[2] }
+      b.leader.height, b.leader.radius = height, height == 2 and 0.5 or radius
+      b.enemies = { b.enemies[1] }
+      b.enemies[1].height, b.enemies[1].radius, b.enemies[1].position = enemyHeight, enemyHeight / 2, vec.new(0, 0, -away)
+    end)
+    local r, state = rig.new(), { yaw = 1, tilt = 0.6 }
+    local goal = framing.compose({ kind = kind, target = 9, side = side, age = 0, rest = 0, pan = 1 }, s, defaults)
+    r:aim(goal); drive(r, state, 10, true)
+    local pose = state.shown
+    return (vertical(pose, vec.new(0, height, 0)) - vertical(pose, vec.new(0, 0, 0))) / 2, pose
+  end
+  for _, kind in ipairs({ "side", "duel", "party" }) do
+    for _, side in ipairs({ 1, -1 }) do
+      for _, enemy in ipairs({ 1.8, 5.2 }) do
+        for _, size in ipairs({ { 3.5, 1.4 }, { 5, 1.2 } }) do
+          local away, label = 6, table.concat({ kind, side, enemy, size[1] }, " ")
+          local share, pose = film(kind, side, away, size[1], enemy, size[2])
+          local person = film(kind, side, away, 2, enemy, 0.5)
+          assert(share < math.max(1.25 * person, 0.5), string.format("larger than a person: %s: %.2f, %.2f", label, share, person))
+          assert(vertical(pose, vec.new(0, size[1], 0)) < 1, "head cut off: " .. label .. " " .. vertical(pose, vec.new(0, size[1], 0)))
+          assert(math.abs(horizontal(pose, vec.new(0, 1, 0))) < 0.85, "leader at the edge: " .. label)
+          assert(math.abs(horizontal(pose, vec.new(0, 1, -away))) < 0.85, "enemy at the edge: " .. label)
+          local eye = pose.position
+          local toLeader, toEnemy = math.atan(-eye.x, -eye.z), math.atan(-eye.x, -away - eye.z)
+          local covered = math.asin(size[2] / math.sqrt(eye.x ^ 2 + eye.z ^ 2))
+          local between = math.abs((toLeader - toEnemy + math.pi) % (2 * math.pi) - math.pi)
+          assert(between > covered, string.format("enemy behind the leader: %s: %.1f of %.1f degrees", label, math.deg(between), math.deg(covered)))
+        end
+      end
+    end
+  end
+end)
+
+test("framing: the usual height is filmed as one that is not known, a taller person from a little further back", function()
+  for _, kind in ipairs({ "side", "duel", "party", "reverse" }) do
+    local goals = {}
+    for i, height in ipairs({ 2, false, 2.2 }) do
+      goals[i] = framing.compose({ kind = kind, target = 9, side = 1, age = 0, rest = 0, pan = 1 },
+                                 battle(function(b) b.leader.height, b.leader.radius = height or nil, height and 0.5 end), defaults)
+    end
+    for _, key in ipairs({ "yaw", "tilt", "back", "push", "fov", "own" }) do near(goals[1][key], goals[2][key], 1e-9) end
+    near(vec.distance(goals[1].look, goals[2].look), 0, 1e-9)
+    local further = goals[3].back - goals[1].back
+    assert(further > 0.1 and further < 1, kind .. " " .. further); assert(goals[3].look.y > goals[1].look.y)
+  end
+end)
+
+test("framing: a shot does not go where an Esper on the leader's side stands in the way", function()
+  local s = battle(function(b) b.party[2].height, b.party[2].radius, b.party[2].position = 3.5, 1.4, vec.new(0, 0, 20) end)
+  local shot = { kind = "side", target = 9, side = 1, age = 0, rest = 0, pan = 1 }
+  local free = framing.places(shot, s, defaults, 0.8)
+  local eye = free[1].eye
+  s.party[2].position = vec.new(eye.x / 2, 0, eye.z / 2)
+  assert(framing.places(shot, s, defaults, 0.8)[1].cost > free[1].cost)
+end)
+
 -- The Croakadile measures 5.2 m each way.
 test("framing: up close to a large enemy the camera stands higher behind the leader, who stays off the edge", function()
   local conf = settings.resolve({ preset = "cinematic" }, readPreset)
@@ -963,6 +1023,38 @@ test("app: a fight with a large enemy opens with the sweep, waits for a running 
 
   _, mod, run = facing(5, { intro = false }); run(0.5); eq(mod.rig.move, nil)
   _, mod, run = facing(1.8); run(0.5); assert(mod.shot); eq(mod.rig.move, nil)
+end)
+
+test("app: after a menu the fight goes on in the same shot, at once and without the sweep", function()
+  for _, seen in ipairs({ true, false }) do  -- whether the mod gets to see that the field was left
+    local m, mod, run, _, symbols = running({})
+    addModel(m, 1, 2.5, 1)
+    run(8)
+    local shot, time, goal = mod.shot, mod.director.combatTime, mod.rig.goal
+    local before = mod.pose
+    if seen then m:putU8(at.state.gameState, 1); run(0.2); eq(mod.shot, nil) end
+    m:putU32(symbols.dbc_gameplay, 0); run(5)
+    m:putU32(symbols.dbc_gameplay, 1)
+    if seen then run(0.1); eq(mod.shot, nil); m:putU8(at.state.gameState, 2) end
+    mod:frame(1 / 60)
+    eq(mod.shot, shot); assert(mod.director.combatTime >= time); eq(mod.rig.move, nil); eq(mod.rig.weight, 1)
+    near(vec.distance(mod.pose.position, before.position), 0, 0.6)
+    local last = mod.pose
+    for _ = 1, 120 do
+      mod:frame(1 / 60)
+      assert(vec.distance(mod.pose.position, last.position) < 0.1, "still on its way")
+      last = mod.pose
+    end
+    eq(mod.rig.move, nil)
+  end
+end)
+
+test("director: a fight with somebody else after a scene is a new one", function()
+  local d = director.new(defaults)
+  for _ = 1, 120 do d:update(battle(), 0.1) end
+  d:update(nil, 0.1); eq(d:isHeld(), true)
+  local other = battle(function(s) s.enemies = { actor(12, 0, -4, 1) }; s.leader.target = 12 end)
+  eq(d:update(other, 0.1), nil); eq(d:isHeld(), false); near(d.combatTime, 0.1)
 end)
 
 test("app: new settings apply in the middle of a fight", function()
@@ -1936,6 +2028,20 @@ local function exploring(options, speed, seconds, check, answer)
   control.run(seconds, check)
   return control
 end
+
+test("explore: an Esper is seen from further away, and a person as before", function()
+  local function distance(height)
+    local c = exploring({}, function() return 5 end, 0)
+    c.world.leader.height = height
+    c.run(6)
+    return vec.distance(c.shown.position, c.place), c.shown.lookAt.y
+  end
+  local usual, look = distance(nil)
+  local person, same = distance(2)
+  near(person, usual, 1e-6); near(same, look, 1e-6)
+  local esper, higher = distance(3.5)
+  assert(esper > 1.5 * usual, esper .. " " .. usual); assert(higher > look + 0.3)
+end)
 
 local function away(control) return vec.distance(control.shown.position, vec.add(control.shown.pivot, vec.new(0, 0, 0))) end
 
