@@ -7,9 +7,11 @@
 --   back   metres to step back from the native camera, to fit a large or distant enemy
 --   shift  how far to move the whole view from the leader towards the enemy
 --   angle  where the camera stands, in degrees from straight behind the leader; `shot.turn` overrides it
+--   ground how steep the ground is, from slope.lua: uphill of the leader the camera goes up as much
 --   aim    the look point for a camera that a wall moved somewhere else: aim(eye)
 local vec = require("dynamic_battle_camera.vec")
 local follow = require("dynamic_battle_camera.follow")
+local slope = require("dynamic_battle_camera.slope")
 
 local M = {}
 
@@ -35,8 +37,8 @@ local SHOTS = {
 
 local WIDE_BODY, BODY_GAP = 2, 1       -- metres: around an enemy with this radius the camera stays this far outside it
 local MAX_OUT = 9                      -- and steps back at most this far for it
-local GIANT, GIANT_FULL = 3.5, 5.5     -- radius from which a leader close to the enemy is filmed more from behind, and fully so
-local REACH, REACH_RAMP = 2, 3         -- metres outside the body where that starts, and over which it grows
+local GIANT, GIANT_FULL = 1.8, 2.5     -- radius from which a leader close to the enemy is filmed more from behind, and fully so
+local REACH, REACH_RAMP = 5, 3         -- metres outside the body where that starts, and over which it grows
 local GIANT_ANGLE = 40                 -- degrees from behind the leader then: further round, the head and neck cover them
 local LARGE, HUGE = 2.5, 4             -- metres: from LARGE on, the shot opens up to show the enemy's full height
 local MAX_BACK, BACK_STEP = 6, 0.25
@@ -47,12 +49,16 @@ local SIDE_RANGE = 8                   -- farther apart than this, the side shot
 local RANGED_REVERSE = 11               -- the same for a ranged leader's shot from behind the enemy
 local RANGED_FROM, RANGED_FULL, RANGED_FOV = 6, 10, 0.88  -- metres from which the lens tightens on a ranged leader's enemy, and by how much
 local NEAR_PUSH = 0.15                 -- share of the way to move in on a melee leader who is at their enemy
+local OPEN_BACK = 0.8                  -- metres further back while a fight is young; the slow move in and out then only goes out
+local YOUNG = 0.45                     -- `build` up to which it counts as young
 local ASPECT, SPREAD = 16 / 9, 0.7     -- share of the picture's width the pair may fill
 local TALL_PAN = 40
 local LEADER_RADIUS, ENEMY_RADIUS = 0.4, 0.5
 local GAP = math.rad(2)                -- between the leader and the enemy, seen from behind the leader
 local MAX_APART = 65                   -- degrees the camera may go round the leader to get that gap
 local PLACES = { 15, 35, 60, 85, 110 } -- degrees to either side, where the camera may stand
+local WIDE_PLACE, WIDE_COST = 85, 1.2  -- beside a giant these stay as they are, but only for that many metres more room
+local BLOCKED_COST, BLOCKED_GAP = 2.5, 0.5  -- metres it is worth that no other large enemy stands in the way, and the distance to keep
 local BEHIND_ONLY = 45                 -- and how far round when every shot stays behind the leader
 local FILL = 0.9                       -- share of the picture's height the pair may fill
 local WAIST = 0.8
@@ -60,6 +66,7 @@ local SPREAD_TILT, SPREAD_BACK = 0.65, 9  -- height of the camera and furthest s
 local SPREAD_PAN, SPREAD_EDGE = 60, 0.85
 local SPREAD_PACE = 0.7                -- share of the usual time for the way back; it starts before the action goes off
 local FRONT_ANGLE, FRONT_LEAST = 135, 95  -- degrees from behind the leader for the view of their face, less near a big enemy
+local NO_FRONT = 3.5                    -- radius of an enemy too big for it when the leader is close
 local FRONT_TILT, FRONT_PUSH, FRONT_FOV = 0.24, 0.45, 0.65
 local CLOSE_LOOK, CLOSE_PUSH, CLOSE_FOV, CLOSE_LOW = 0.6, 0.3, 0.9, 0.3  -- moving in on a casting leader: turn to them, way there, lens, how much lower
 local CLOSE_PACE, CLOSE_STEP, CLOSE_LEAST = 1.3, 0.1, 2.3  -- metres from the leader at the closest
@@ -70,6 +77,7 @@ local CROWD_NEAR, CROWD_FAR = 20, 100  -- among many enemies, any angle from beh
 local RAISED = 0.75                    -- height over a large crowd or in a tight spot
 local CROWD_SEEN, CROWD_BACK = 8, 4    -- metres: enemies this near the leader should fit, stepping back at most this far for it
 local CALM_SWAY = 0.35                 -- share of the usual pan with a large enemy; the slow move in and out stops
+local BESIDE_RAISE, BESIDE_EDGE = 0.4, 0.55  -- beside a giant: how much of the way up the camera goes, and LEADER_EDGE then
 local LEADER_EDGE = 0.8                -- share of half the picture's width the leader may stand from the middle
 
 local OPENING_ANGLE = 0.5              -- the first side shot of a fight starts this share of the way round
@@ -125,22 +133,7 @@ function M.side(snapshot, targetId, current)
   return angle > 0 and 1 or -1
 end
 
-local function heights(shot, settings)
-  local raise = shot.raise or 0
-  if not shot.finale and raise == 0 then return settings end
-  local function height(own, finale) return vec.mix(shot.finale and own * finale or own, math.max(own, RAISED), raise) end
-  return setmetatable({ floor = height(settings.floor, FINALE_FLOOR), ceiling = height(settings.ceiling, FINALE_CEILING) }, { __index = settings })
-end
-
-local function heading(from, to) return math.atan(to.x - from.x, to.z - from.z) end
 local function flat(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2) end
-
--- Half the angle a body takes up, seen from `eye`.
-local function halfWidth(eye, p, radius) return math.asin(math.min(radius / math.max(flat(eye, p), 1e-3), 1)) end
-
-local function halfPicture(fov) return math.atan(math.tan(fov / 2) * ASPECT) end
-
-function M.isLarge(enemy) return (enemy.height or 0) >= LARGE end
 
 -- 0 to 1: how much the leader is within reach of a giant, whose head and neck stick out past them.
 local function besideGiant(leader, target)
@@ -148,6 +141,22 @@ local function besideGiant(leader, target)
   return vec.clamp((radius - GIANT) / (GIANT_FULL - GIANT), 0, 1)
     * vec.clamp((radius + REACH - flat(leader, target.position)) / REACH_RAMP, 0, 1)
 end
+
+local function heights(shot, settings, beside)
+  local raise = math.max(shot.raise or 0, BESIDE_RAISE * beside)
+  if not shot.finale and raise == 0 then return settings end
+  local function height(own, finale) return vec.mix(shot.finale and own * finale or own, math.max(own, RAISED), raise) end
+  return setmetatable({ floor = height(settings.floor, FINALE_FLOOR), ceiling = height(settings.ceiling, FINALE_CEILING) }, { __index = settings })
+end
+
+local function heading(from, to) return math.atan(to.x - from.x, to.z - from.z) end
+
+-- Half the angle a body takes up, seen from `eye`.
+local function halfWidth(eye, p, radius) return math.asin(math.min(radius / math.max(flat(eye, p), 1e-3), 1)) end
+
+local function halfPicture(fov) return math.atan(math.tan(fov / 2) * ASPECT) end
+
+function M.isLarge(enemy) return (enemy.height or 0) >= LARGE end
 
 local function nearGiant(angle, beside)
   return vec.mix(angle, vec.clamp(angle, -GIANT_ANGLE, GIANT_ANGLE), beside)
@@ -215,6 +224,9 @@ local function keepLeader(eye, leader, look, limit)
   return vec.new(eye.x + distance * math.sin(to), look.y, eye.z + distance * math.cos(to))
 end
 
+-- Up from a place meant for flat ground to the same height above the slope.
+local function lifted(eye, shot, leader) return vec.add(eye, vec.new(0, slope.lift(shot.ground, eye, leader), 0)) end
+
 -- Where a shot's camera stands at `angle` degrees from straight behind the leader.
 local function layout(shot, leader, target, settings, turn, angle, sway)
   local s, apart = SHOTS[shot.kind], vec.sub(target.position, leader)
@@ -227,7 +239,7 @@ local function layout(shot, leader, target, settings, turn, angle, sway)
   end
   local tilt, direction = settings[s.height], yaw or shot.yaw or 0
   local centre = vec.add(vec.add(leader, shift), vec.new(0, follow.FOCUS, 0))
-  local function stand(back) return vec.add(centre, follow.offset(direction, tilt, back)) end
+  local function stand(back) return lifted(vec.add(centre, follow.offset(direction, tilt, back)), shot, leader) end
   return { yaw = yaw, tilt = tilt, shift = shift, stand = stand }
 end
 
@@ -288,13 +300,30 @@ function M.openingSide(snapshot, targetId)
   return math.abs(wrap(snapshot.cameraYaw - toTarget - math.pi)) <= math.rad(STAY_SIDE) and view or near
 end
 
+-- Whether a large enemy other than the leader's stands in the way of a camera at `eye`, or around it.
+local function blocked(eye, snapshot, targetId)
+  local leader = snapshot.leader.position
+  local dx, dz = leader.x - eye.x, leader.z - eye.z
+  local far = math.max(math.sqrt(dx * dx + dz * dz), 1e-3)
+  for _, enemy in ipairs(snapshot.enemies) do
+    if enemy.id ~= targetId and M.isLarge(enemy) then
+      local x, z, radius = enemy.position.x - eye.x, enemy.position.z - eye.z, enemy.radius or ENEMY_RADIUS
+      local along = (x * dx + z * dz) / far
+      if x * x + z * z < (radius + BLOCKED_GAP) ^ 2 then return true end
+      if along > 0 and along < far and math.abs(x * dz - z * dx) / far < radius then return true end
+    end
+  end
+  return false
+end
+
 -- The places the camera could film this shot from, for the scout to check. `shows(eye)` tells how much of the
 -- angle between the leader and the enemy fits in the picture from there, 0 to 1.
 function M.places(shot, snapshot, settings, fov)
   local leader, target = snapshot.leader.position, find(snapshot.enemies, shot.target)
   local list = {}
-  settings = heights(shot, settings)
+  settings = heights(shot, settings, target and besideGiant(leader, target) or 0)
   if not target or not bearing(leader, target.position) then return list end
+  shot.ground = slope.of(snapshot)
   local wide = 2 * halfPicture(math.min(fov or 0.8, math.rad(settings.lens))) * FILL
   local function shows(eye)
     local between = math.abs(wrap(heading(eye, target.position) - heading(eye, leader)))
@@ -304,8 +333,11 @@ function M.places(shot, snapshot, settings, fov)
   for _, side in ipairs({ -1, 1 }) do
     for _, place in ipairs(PLACES) do
       if settings.side > 0 or place <= BEHIND_ONLY then
-        local angle = nearGiant(side * place, beside)
-        list[#list + 1] = { angle = angle, shows = shows, eye = layout(shot, leader, target, settings, 0, angle, 0).stand(0) }
+        local wide = beside > 0 and place >= WIDE_PLACE
+        local angle = wide and side * place or nearGiant(side * place, beside)
+        local eye = layout(shot, leader, target, settings, 0, angle, 0).stand(0)
+        list[#list + 1] = { angle = angle, shows = shows, eye = eye, wide = wide,
+                            cost = (wide and WIDE_COST * beside or 0) + (blocked(eye, snapshot, shot.target) and BLOCKED_COST or 0) }
       end
     end
   end
@@ -360,11 +392,12 @@ local function spreadOut(goal, shot, snapshot, target, settings, fov, lens)
     return true
   end
   local back = stepOut(goal.body, vec.add(centre, follow.offset(goal.yaw or 0, tilt)), goal.yaw or 0)
-  while back < SPREAD_BACK and not fits(vec.add(centre, follow.offset(goal.yaw or 0, tilt, back))) do back = back + BACK_STEP end
+  local function stand() return lifted(vec.add(centre, follow.offset(goal.yaw or 0, tilt, back)), shot, leader) end
+  while back < SPREAD_BACK and not fits(stand()) do back = back + BACK_STEP end
   local function aim(eye) return keepLeader(eye, leader, look, wide) end
   goal.tilt, goal.shift, goal.back, goal.push, goal.fov, goal.pan = tilt, shift, back, 0, lens, math.rad(SPREAD_PAN)
   goal.pace, goal.track = SPREAD_PACE, true
-  goal.look, goal.aim = aim(vec.add(centre, follow.offset(goal.yaw or 0, tilt, back))), aim
+  goal.look, goal.aim = aim(stand()), aim
   return goal
 end
 
@@ -380,7 +413,7 @@ local function frontOf(goal, snapshot, target, fov, lens)
     and flat(vec.add(centre, follow.offset(yaw(), FRONT_TILT)), target.position) < (target.radius or ENEMY_RADIUS) + 1 do
     angle = angle - 5
   end
-  if besideGiant(leader, target) > 0 then return goal end  -- no room for the camera between the two
+  if (target.radius or 0) > NO_FRONT and besideGiant(leader, target) > 0 then return goal end  -- no room for the camera between the two
   local height = vec.clamp(snapshot.leader.height or USUAL_HEIGHT, 1.2, 2.2)
   local look = vec.add(leader, vec.new(0, FACE * height, 0))
   goal.yaw, goal.tilt, goal.shift, goal.back, goal.push = yaw(), FRONT_TILT, vec.new(0, 0, 0), 0, FRONT_PUSH
@@ -403,7 +436,7 @@ local function closeOn(goal, shot, snapshot, target, share, fov)
       local look = keepLeader(eye, target.position, vec.lerp(usual(eye), chest, CLOSE_LOOK * s), edge)
       return keepLeader(eye, leader, look, edge)
     end
-    local eye = vec.add(vec.add(leader, shift), vec.add(vec.new(0, follow.FOCUS, 0), follow.offset(goal.yaw or 0, tilt, back)))
+    local eye = lifted(vec.add(vec.add(leader, shift), vec.add(vec.new(0, follow.FOCUS, 0), follow.offset(goal.yaw or 0, tilt, back))), shot, leader)
     local look = aim(eye)
     local moved = vec.lerp(eye, look, push)
     local fits = math.abs(wrap(heading(moved, target.position) - heading(moved, leader))) <= 2 * edge
@@ -431,10 +464,12 @@ end
 
 -- Returns nil when the target is gone; the caller keeps the previous goals. `fov` is the native one.
 function M.compose(shot, snapshot, settings, fov)
-  settings = heights(shot, settings)
-  local intensity = settings.intensity
   local s, leader, target = SHOTS[shot.kind], snapshot.leader.position, find(snapshot.enemies, shot.target)
   if not target then return nil end
+  shot.ground = slope.of(snapshot)
+  local beside = besideGiant(leader, target)
+  settings = heights(shot, settings, beside)
+  local intensity = settings.intensity
 
   local look = vec.lerp(leader, target.position, s.toTarget)
   local turn = 0
@@ -464,7 +499,7 @@ function M.compose(shot, snapshot, settings, fov)
   elseif not angle then
     angle = shot.side * clearOfLeader(shot, leader, target, settings, turn, s.angle)
   end
-  angle = nearGiant(angle, besideGiant(leader, target))
+  if not shot.wide then angle = nearGiant(angle, beside) end
   local t = math.max(shot.rest - SWAY_DELAY, 0)
   local sway = shot.pan * settings.sway * (shot.calm and CALM_SWAY or 1) * math.min(t / SWAY_RAMP, 1) * math.sin(2 * math.pi * t / SWAY_PERIOD)
   local place = layout(shot, leader, target, settings, turn, angle, sway)
@@ -482,16 +517,22 @@ function M.compose(shot, snapshot, settings, fov)
   back = math.max(back, out)
   local dolly = settings.dolly * shot.pan * -math.sin(2 * math.pi * math.max(shot.age - DOLLY_DELAY, 0) / DOLLY_PERIOD)
   if shot.calm or shot.crowd then dolly = 0 end
+  local young = 0
+  if (shot.kind == "side" or shot.kind == "duel") and not shot.calm and not shot.crowd then
+    young = vec.clamp((1 - (shot.build or 0)) / (1 - YOUNG), 0, 1)
+  end
+  local open = young * (OPEN_BACK * math.min(intensity, 1) + settings.dolly) + dolly
+  if shot.boxed then dolly = dolly * (1 - young); open = dolly end
   if dolly < 0 and back > 0 then dolly = -dolly end  -- already as close as the pair allows
   local tallEye = place.stand(math.max(spread, tall * share, out))
-  back = back + dolly
+  back = math.max(back + dolly, open)
   local zoom, side = lens * vec.mix(tight, 1, share) * (shot.finale and FINALE_FOV or 1), shot.side
   if shot.ranged and shot.kind == "duel" then
     local far = vec.clamp((flat(leader, target.position) - RANGED_FROM) / (RANGED_FULL - RANGED_FROM), 0, 1)
     zoom = zoom * vec.mix(1, RANGED_FOV, far * (shot.build or 0) * math.min(intensity, 1))
   end
   local moveIn = (shot.kind == "side" or shot.kind == "duel") and not shot.crowd and NEAR_PUSH * (shot.near or 0) or 0
-  local limit = halfPicture(fov * zoom) * LEADER_EDGE
+  local limit = halfPicture(fov * zoom) * vec.mix(LEADER_EDGE, BESIDE_EDGE, beside)
   local function aim(eye, heightEye)
     local to = look
     if share > 0 then to = vec.new(to.x, vec.mix(to.y, lookHeight(heightEye or eye, to), share), to.z) end
@@ -512,6 +553,7 @@ function M.compose(shot, snapshot, settings, fov)
     back = back,
     shift = place.shift,
     body = body,
+    ground = shot.ground,
     whip = shot.whip ~= nil,
     quick = shot.whip ~= nil,
     gentle = shot.opening and not shot.spread and shot.age < GENTLE_SECONDS,

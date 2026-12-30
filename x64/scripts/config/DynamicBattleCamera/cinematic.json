@@ -15,5 +15,6 @@
   "behind": true,
   "intro": true,
   "explore": true,
-  "playerFollow": true
+  "playerFollow": true,
+  "talk": true
 }

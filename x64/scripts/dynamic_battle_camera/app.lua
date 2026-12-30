@@ -3,12 +3,17 @@ local director = require("dynamic_battle_camera.director")
 local explore = require("dynamic_battle_camera.explore")
 local focus = require("dynamic_battle_camera.focus")
 local facing = require("dynamic_battle_camera.facing")
+local follow = require("dynamic_battle_camera.follow")
 local framing = require("dynamic_battle_camera.framing")
 local rig = require("dynamic_battle_camera.rig")
 local scout = require("dynamic_battle_camera.scout")
 local spells = require("dynamic_battle_camera.spells")
+local talk = require("dynamic_battle_camera.talk")
 local trouble = require("dynamic_battle_camera.trouble")
 local veil = require("dynamic_battle_camera.veil")
+
+local TALK_OVER = 0.5            -- seconds without anybody speaking after which a talk has ended
+local LED_AWAY, ZOOMED = 1, 0.1  -- metres and share by which the game's camera changes when a script moves it
 
 local M = {}
 M.__index = M
@@ -24,7 +29,7 @@ function M.new(observer, camera, settings, log, lens, veilPort)
   return setmetatable({
     observer = observer, camera = camera, lens = lens, veilPort = veilPort, veil = veil.new(), settings = settings, log = log,
     director = director.new(settings), rig = rig.new(), scout = scout.new(),
-    explore = explore.new(),
+    explore = explore.new(), talk = talk.new(),
     spells = spells.new(), trouble = trouble.new(), facing = facing.new(), focus = focus.new(), actions = {},
     sinceSample = SAMPLE_SECONDS, snapshot = nil, shot = nil, status = nil,
     leader = nil, leaderDown = 0, introWait = 0, fov = nil,
@@ -40,6 +45,7 @@ function M:standDown()
   self.camera:release()
   self:releaseLens()
   self:releaseVeil()
+  self:dropTalk()
   self.rig:reset()
   self.scout:reset()
   self.explore:reset()
@@ -57,6 +63,7 @@ function M:shoulder(native, follow, dt)
   local near = self.settings.exploreDistance
   self.explore:update(self.settings.explore and follow ~= nil, self.rig.speed, dt)
   if self.rig:isSnapping() then self.explore:changeLeader() end
+  self.explore:feel(native.lookAt, not self.shot and self.snapshot or nil, dt)
   local shoulder = self.explore:shoulder(self.rig.heading, native.fov, near)
   if shoulder and follow and not self.shot then
     self:scoutFor("shoulders")
@@ -184,7 +191,7 @@ function M:watchFacing(snapshot)
   local over = self.director:takeShortFightOver()
   if not snapshot then return end
   local offset = self.facing:update(snapshot.leader)
-  if offset then self.log(string.format("facing known, off by %d degrees", math.deg(offset))) end
+  if offset then self.log(string.format("facing known, off by %.0f degrees", math.deg(offset))) end
   if over and self.settings.behind then
     local yaw = self.facing:behind(snapshot.leader)
     if yaw then self.rig:goHome(yaw) end
@@ -238,6 +245,7 @@ function M:sample()
   if self.director:takePunch() and self.settings.punch then self.rig:punch(math.min(self.settings.intensity, 1)) end
   if not before and self.shot and self.settings.intro and self:facesLarge() then self.introWait = INTRO_WAIT_SECONDS end
   if self.shot then
+    self.scout:watchReach(self.shot, self.rig.reach)
     local goal = framing.compose(self.shot, snapshot, self.settings, self.fov)
     if goal then
       self.rig:aim(goal)
@@ -245,7 +253,7 @@ function M:sample()
       self.scout:aim(framing.places(self.shot, snapshot, self.settings, self.fov))
       local before = self.shot.turn
       if not self.shot.spread then self.scout:place(self.shot, goal.angle, elapsed) end
-      if self.shot.turn ~= before then self.log(string.format("no room, moving round to %d degrees", self.shot.turn)) end
+      if self.shot.turn ~= before then self.log(string.format("no room, moving round to %.0f degrees", self.shot.turn)) end
     end
   end
   self:report(reason)
@@ -284,8 +292,11 @@ end
 function M:thinOut(pose, dt)
   if not self.veilPort then return end
   local spread = self.shot and self.shot.spread
-  local eye = self.settings.seeThrough and pose and pose.position or nil
-  local list = self.veil:update(eye, self.snapshot, spread and spread.target, dt)
+  local eye = self.settings.seeThrough and not self.partner and pose and pose.position or nil
+  local list = self.veil:update(eye, self.snapshot, spread and spread.target, dt, self.shot and self.shot.target)
+  if self.settings.seeThrough then
+    for _, entry in ipairs(self.talk:clearView(pose, self.partner, dt)) do list[#list + 1] = entry end
+  end
   self.veilPort:show(list)
   if #list > 0 and not self.veiled then self.log("see-through: " .. #list .. " in the way") end
   self.veiled = #list > 0
@@ -311,6 +322,97 @@ function M:pullFocus(pose, dt)
   end
 end
 
+function M:dropTalk()
+  self.talk:reset()
+  self.talking, self.partner = false, nil
+  self:dropZoom()
+end
+
+-- Other mods change the field of view after this one. The poses keep to the camera's own, and what the picture is
+-- drawn with follows in proportion while a talk is filmed.
+function M:watchLens(native)
+  if not self.zooming then self.drawn = self.camera:drawnFov() end
+  self.lensRatio = self.camera.canZoom and self.drawn and self.drawn / native.fov or 1
+end
+
+function M:zoomFor(pose)
+  self.zooming = pose ~= nil and (self.talking or self.zooming and self.rig.move ~= nil)
+  if self.zooming then pose.drawn = pose.fov * self.lensRatio end
+  self.camera:zoom(self.zooming and pose.drawn or nil)
+end
+
+function M:dropZoom()
+  self.zooming = false
+  self.camera:zoom(nil)
+end
+
+-- Some talks come with camera work of the game's own: another camera, or its usual one led away from the leader or
+-- zoomed. Those stay the game's until the talk is over, or the two would take turns. `native` is nil for another camera.
+function M:watchDirected(speaker, native, dt)
+  if speaker then self.sinceTalk = 0 else self.sinceTalk = (self.sinceTalk or math.huge) + dt end
+  if self.sinceTalk > TALK_OVER then self.directed, self.talkFrom = false, nil; return end
+  if self.directed then return end
+  if native and speaker then self.talkFrom = self.talkFrom or { lookAt = native.lookAt, fov = native.fov } end
+  local from = self.talkFrom
+  if not native or from and (vec.distance(native.lookAt, from.lookAt) > LED_AWAY or math.abs(native.fov / from.fov - 1) > ZOOMED) then
+    self.directed = true
+    self.log("this talk is filmed by the game")
+  end
+end
+
+-- The close shot of the character the leader talks to, or nil. Fights come first.
+function M:conversation(native, dt)
+  local speaker = self.settings.talk and not self.shot and self.observer:conversation(dt) or nil
+  self:watchDirected(speaker, native, dt)
+  if self.directed then speaker = nil end
+  local leader = vec.sub(native.lookAt, vec.new(0, follow.FOCUS, 0))
+  local refused = speaker and (speaker.kind ~= 3 and "not a person" or talk.refuses(speaker, leader))
+  local id = speaker and speaker.id
+  if id ~= self.spokenTo then
+    self.spokenTo = id
+    if speaker then
+      self.log(string.format("talking to %X, kind %d, %.2f high, eyes %.2f, face %s, %.1f m away%s%s", id, speaker.kind, speaker.height or 0,
+                             speaker.eyes or 0, speaker.face and string.format("%.2f up", speaker.face.y - speaker.position.y) or "not found",
+                             vec.distance(speaker.position, leader), speaker.facing and "" or ", facing not known",
+                             refused and ", not filmed: " .. refused or ""))
+    end
+  end
+  local shot, starts
+  if speaker and not refused then
+    speaker.fades = self.veilPort ~= nil and self.settings.seeThrough
+    self:scoutFor("talk")
+    local fov = native.fov * self.lensRatio
+    local places, face = self.talk:places(speaker, leader, fov)
+    self.scout:aim(places)
+    local from = self.pose and self.pose.position or native.position
+    shot, starts = self.talk:update(speaker, leader, from, fov, self.scout.room, dt)
+    if shot then shot.fov = shot.fov / self.lensRatio end
+    if starts then self.rig:startTalk(native) end
+    local over = shot and self.talk.over
+    if shot and (starts or over ~= self.overShoulder) then self.log(over and "filmed over the leader's shoulder" or "filmed close") end
+    if shot then self.overShoulder = over end
+    self.face = shot and shot.focus or face
+  end
+  if self.talking and not shot then self.rig:endTalk(); self.talk.id, self.face = nil, nil end
+  self.talking = shot ~= nil
+  self.partner = shot and speaker or nil
+  return shot
+end
+
+-- True while the lens belongs to a talk.
+function M:focusTalk(pose, dt)
+  if not self.lens or not (self.talking or self.talk.open > 0) then return false end
+  local own = self.lens:readOwn()
+  local lens = own and self.talk:lens(pose, self.talking and self.face, self.settings.focus, own.fNumber, dt)
+  if not lens then
+    self:closeLens()
+    return self.talking
+  end
+  self.camera:focusAt(lens.distance)
+  self.lens:open(lens.fNumber)
+  return true
+end
+
 function M:frame(dt)
   if self.observer:isPaused() then return end
   dt = vec.clamp(dt, 0, MAX_STEP)
@@ -319,15 +421,18 @@ function M:frame(dt)
     self.camera:release()
     self:releaseLens()
     self:releaseVeil()
+    self:dropTalk()
     self.rig:reset()
     self.explore:reset()
     return
   end
   local native = self.camera:isGameplayCamera() and self.camera:readNative()
   if not native then
+    self:watchDirected(self.settings.talk and self.observer:conversation(dt) or nil, nil, dt)
     self.camera:release()
     self:releaseLens()
     self:releaseVeil()
+    self:dropTalk()
     self.rig:cut()
     self.explore:reset()
     return
@@ -342,21 +447,32 @@ function M:frame(dt)
   if self.settings.probe then return end
   if swapped and self.shot then self.rig:glide() end
 
+  self:watchLens(native)
+  local close = self:conversation(native, dt)
   local engaged = self.shot ~= nil
   local follow = self.camera:readFollow()
   if follow then
     self.rig:trackPlayer(native, follow, dt)
     self:stage(native, dt)
     local yaw, tilt = self.rig:steer(follow, engaged, dt, self.settings.explore and self.settings.playerFollow)
-    if yaw then self.camera:steer(yaw, tilt) end
+    if yaw and not close then self.camera:steer(yaw, tilt) end
   end
-  local pose = self.rig:pose(native, engaged, dt, self.camera:blockedAt(), self:shoulder(native, follow, dt))
-  if pose then
-    pose.probe = self.scout:step(native.lookAt, self.camera:probed())
-    self.pose = pose
-    self.camera:show(pose)
-    self:pullFocus(pose, dt)
+  local pose
+  if close then
+    self.explore:update(self.settings.explore and follow ~= nil, self.rig.speed, dt)
+    pose = self.rig:talkPose(close, dt, self.camera:blockedAt())
   else
+    pose = self.rig:pose(native, engaged, dt, self.camera:blockedAt(), self:shoulder(native, follow, dt))
+  end
+  if pose then
+    -- The checks start from the picture's pivot, which is the face only once the glide has arrived there.
+    pose.probe = (not close or not self.rig.move) and self.scout:step(close and close.focus or native.lookAt, self.camera:probed()) or nil
+    self.pose = pose
+    self:zoomFor(pose)
+    self.camera:show(pose)
+    if not self:focusTalk(pose, dt) then self:pullFocus(pose, dt) end
+  else
+    self:zoomFor(nil)
     self.camera:release()
     self:releaseLens()
   end

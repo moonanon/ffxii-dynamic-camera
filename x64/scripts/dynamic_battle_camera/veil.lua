@@ -6,7 +6,8 @@ local M = {}
 M.__index = M
 
 local FAINT, FAINT_WALKING, FAINT_ENEMY = 0.3, 0.15, 0.55  -- how solid someone in the way is drawn: in a fight, outside one, an enemy
-local TOO_LARGE = 4              -- metres: an enemy this tall stays solid
+local TOO_LARGE = 4              -- metres: the leader's own enemy stays solid if this tall
+local FAINT_INSIDE = 0.12        -- somebody the camera is in
 local FADE_SECONDS = 0.2         -- time constant
 local WAIT_SECONDS = 0.25        -- someone passing by does not fade
 local CLOSE = 1.6                -- metres from the camera within which anyone in the picture is too big
@@ -36,15 +37,23 @@ function M.covers(eye, leader, actor, slack)
   return fills, fills
 end
 
--- `keep` is the id of someone the shot is about. Without an eye everyone turns solid again.
+-- Whether the camera is in the body of `actor`.
+function M.contains(eye, actor, slack)
+  local x, z, half = actor.position.x - eye.x, actor.position.z - eye.z, (actor.radius or HALF_WIDTH) + (slack or 0)
+  return x * x + z * z < half * half and actor.position.y + (actor.height or HEIGHT) > eye.y
+end
+
+-- `keep` is the id of someone the shot is about, `target` of the enemy the leader fights. Without an eye everyone turns solid again.
 -- Returns a list of { model, opacity }.
-function M:update(eye, snapshot, keep, dt)
+function M:update(eye, snapshot, keep, dt, target)
   local list, seen = {}, {}
   local function add(actor, faint)
     local was = self.shown[actor.id] or { opacity = 1, waited = 0 }
-    local covering, close = false, false
+    local covering, close, inside = false, false, false
     if eye and actor.id ~= snapshot.leader.id and actor.id ~= keep then
       covering, close = M.covers(eye, snapshot.leader, actor, was.fading and SLACK)
+      inside = M.contains(eye, actor, was.fading and SLACK)
+      if inside then covering, close, faint = true, true, FAINT_INSIDE end
     end
     local now = { waited = covering and was.waited + dt or 0 }
     now.fading = covering and (was.fading or close or now.waited >= WAIT_SECONDS) or false
@@ -55,7 +64,7 @@ function M:update(eye, snapshot, keep, dt)
   end
   for _, actor in ipairs(snapshot and snapshot.party or {}) do add(actor, snapshot.inCombat and FAINT or FAINT_WALKING) end
   for _, enemy in ipairs(snapshot and snapshot.enemies or {}) do
-    if (enemy.height or 0) < TOO_LARGE then add(enemy, FAINT_ENEMY) end
+    if (enemy.height or 0) < TOO_LARGE or enemy.id ~= target then add(enemy, FAINT_ENEMY) end
   end
   self.shown = seen
   return list

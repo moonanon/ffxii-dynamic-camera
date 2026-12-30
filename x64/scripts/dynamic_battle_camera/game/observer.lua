@@ -17,6 +17,10 @@ M.__index = M
 local RESCAN_SECONDS = 1.0
 local ENGAGE_RANGE = 30
 local MAX_AREA = 30                  -- metres; a larger one means the action list was not found
+local SEARCH_SECONDS, NEARBY = 0.3, 4  -- between two looks at who is around a speaker, and metres from them
+local LOWEST_EYES, USUAL_EYES = 0.2, 1.7  -- metres above the feet
+local STRETCH, FACE_ASIDE = 1.35, 1.2     -- a face higher than this share of the usual, or further from the feet in metres, was read wrong
+local PERSON = 3                     -- kind of unit that walks about
 local MIN_SIZE, MAX_SIZE = 0.05, 80  -- metres; anything else is not a real measurement
 
 function M.new(memory, addresses)
@@ -28,6 +32,7 @@ end
 -- Drops everything tied to the current map.
 function M:reset()
   self.known, self.sinceScan = nil, 0
+  self.speaker, self.others = nil, nil
 end
 
 function M:isPaused()
@@ -75,7 +80,8 @@ function M:scanPool(records)
   return known
 end
 
-function M:resolveHandle(handle)
+-- Address of the unit a handle stands for, or nil.
+function M:unitOf(handle)
   local m, h, u = self.memory, self.at.handles, self.at.unit
   if handle == 0 or (m.readU8(h.gate) & 0x10) == 0 then return nil end
   local class, index, generation = (handle >> 16) & 0xF, handle & 0xFFFF, (handle >> 20) & 0x7FF
@@ -86,7 +92,12 @@ function M:resolveHandle(handle)
   if index >= m.readS32(manager + 0x20) or index >= m.readS32(list) then return nil end
   local wrapper = m.readU64(list + 8 + 8 * index)
   if wrapper == 0 or m.readU16(wrapper + u.generation) ~= generation then return nil end
-  local actor = m.readU64(wrapper + u.actor)
+  return wrapper
+end
+
+function M:resolveHandle(handle)
+  local unit = self:unitOf(handle)
+  local actor = unit and self.memory.readU64(unit + self.at.unit.actor) or 0
   return actor ~= 0 and actor or nil
 end
 
@@ -95,8 +106,11 @@ function M:targetOf(entry)
 end
 
 function M:positionOf(actor)
+  return self:unitPosition(self.memory.readU64(actor + self.at.actors.unit))
+end
+
+function M:unitPosition(unit)
   local m, u = self.memory, self.at.unit
-  local unit = m.readU64(actor + self.at.actors.unit)
   if unit == 0 then return nil end
   local kind = m.readU8(unit + u.kind) >> 5
   if kind ~= 1 and kind ~= 3 then return nil end
@@ -108,8 +122,12 @@ end
 
 -- Address of the model the actor is drawn with, or nil.
 function M:modelOf(actor)
+  return self:unitModel(self.memory.readU64(actor + self.at.actors.unit))
+end
+
+function M:unitModel(unit)
   local m, o = self.memory, self.at.models
-  local link = m.readU64(m.readU64(actor + self.at.actors.unit) + self.at.unit.modelIndex)
+  local link = m.readU64(unit + self.at.unit.modelIndex)
   local list = m.readU64(o.listPointer)
   if link == 0 or list == 0 then return nil end
   local index = m.readS32(link)
@@ -131,6 +149,54 @@ function M:sizeOf(model)
     size[axis] = metres
   end
   return size[1], (size[0] + size[2]) / 4
+end
+
+-- How high above the feet the model file puts the eyes of somebody who stands, or nil.
+function M:eyesOf(model)
+  local m, o = self.memory, self.at.models
+  local data = model and m.readU64(model + o.data) or 0
+  local start = data ~= 0 and m.readU16(data + o.skeleton) or 0
+  if start == 0 then return nil end
+  local metres = m.readFloat(data + start + o.eyes + 4) * m.readFloat(model + o.baseScale + 4) * m.readFloat(model + o.axisScale + 4)
+                 * m.readFloat(model + o.scale)
+  return metres >= LOWEST_EYES and metres <= MAX_SIZE and metres or nil
+end
+
+-- Address of the model's skeleton as it stands now, or nil.
+function M:skeletonOf(model)
+  local m, o, base = self.memory, self.at.models, self.memory.readU64(self.at.actions.packBase)
+  local group, number = m.readU32(model + o.group), m.readS32(model + o.number)
+  local list = group ~= 0 and number >= 0 and m.readU64(base + group + o.groupList) or 0
+  if list == 0 then return nil end
+  local entries, blocks = m.readU64(list + o.entries), m.readU64(list + o.blocks)
+  if entries == 0 or blocks == 0 or m.readS32(entries + 16 * number) == -1 then return nil end
+  local block = m.readU32(blocks + 32 * (number >> (m.readU32(list + o.shift) & 31)) + o.blockAddress)
+  if block == 0 then return nil end
+  return base + block + (m.readU32(list + o.mask) & number) * m.readU32(list + o.stride2)
+end
+
+-- Where the face is now, or nil. `position` is where its owner stands and `eyes` how high it is when they stand upright.
+function M:faceOf(model, position, eyes)
+  local m, o = self.memory, self.at.models
+  local data = model and m.readU64(model + o.data) or 0
+  local start = data ~= 0 and m.readU16(data + o.points) or 0
+  if start == 0 then return nil end
+  local point = data + start
+  local bone, skeleton = m.readU16(point), self:skeletonOf(model)
+  if bone == o.noBone or not skeleton then return nil end
+  local count, bones = m.readU16(skeleton + o.boneCount), m.readU32(skeleton + o.bones)
+  if bones == 0 or count > o.mostBones or bone >= count then return nil end
+  local matrix = m.readU64(self.at.actions.packBase) + bones + bone * o.boneSize + o.boneMatrix
+  local x, y, z = m.readFloat(point + 4), m.readFloat(point + 8), m.readFloat(point + 12)
+  local function along(axis)
+    return x * m.readFloat(matrix + axis) + y * m.readFloat(matrix + 0x10 + axis) + z * m.readFloat(matrix + 0x20 + axis)
+           + m.readFloat(matrix + 0x30 + axis)
+  end
+  local face = vec.new(along(0), along(4), along(8))
+  if not vec.isFiniteVec(face) then return nil end
+  local up, aside = face.y - position.y, math.sqrt((face.x - position.x) ^ 2 + (face.z - position.z) ^ 2)
+  if up < LOWEST_EYES or up > (eyes or USUAL_EYES) * STRETCH or aside > FACE_ASIDE then return nil end
+  return face
 end
 
 -- Address of the first row of the game's action list, or nil if what is there does not look like it.
@@ -179,11 +245,69 @@ function M:weaponOf(record)
 end
 
 function M:facingOf(actor)
+  return self:unitFacing(self.memory.readU64(actor + self.at.actors.unit))
+end
+
+function M:unitFacing(unit)
   local m, u = self.memory, self.at.unit
-  local unit = m.readU64(actor + self.at.actors.unit)
   local offset = u.facing[m.readU8(unit + u.kind) >> 5]
   local yaw = offset and m.readFloat(m.readU64(unit + u.position) + offset)
   return yaw and yaw == yaw and math.abs(yaw) < 100 and yaw or nil
+end
+
+-- Calls `visit(unit)` for every unit on the map until it returns true.
+function M:eachUnit(visit)
+  local m, h, t = self.memory, self.at.handles, self.at.talk
+  for class = 0, t.classes - 1 do
+    local manager = h.manager + class * h.stride
+    local list = (m.readU8(manager + 0x10) & 1) ~= 0 and m.readU64(manager + 8) or 0
+    local count = list ~= 0 and m.readS32(list) or 0
+    for i = 0, count <= t.mostUnits and count - 1 or -1 do
+      local unit = m.readU64(list + 8 + 8 * i)
+      if unit ~= 0 and visit(unit) then return end
+    end
+  end
+end
+
+function M:isSpeaking(unit)
+  local t = self.at.talk
+  return (self.memory.readU8(unit + t.unitFlags) & t.speaking) ~= 0
+end
+
+-- Whom the player is talking to: { id, kind, position, height, eyes = metres above the feet or nil, face = where it is now
+-- or nil, radius, facing, others = { { position, model } } for the people near them, the leader too }, or nil. Cheap while nobody talks.
+function M:conversation(dt)
+  local m, t = self.memory, self.at.talk
+  if m.readU8(t.running) ~= 1 or m.readU8(self.at.state.gameState) ~= 2 or m.readU32(self.at.state.mapLoadState) ~= 1 then
+    self.speaker, self.others, self.sinceSearch = nil, nil, nil
+    return nil
+  end
+  self.sinceSearch = (self.sinceSearch or math.huge) + dt
+  local search = self.sinceSearch >= SEARCH_SECONDS
+  if self.speaker and not self:isSpeaking(self.speaker) then self.speaker = nil end
+  if not self.speaker and search then
+    local unit = self:unitOf(m.readU32(t.target))
+    if unit and self:isSpeaking(unit) then self.speaker = unit
+    else self:eachUnit(function(u) if self:isSpeaking(u) then self.speaker = u; return true end end) end
+  end
+  local position = self.speaker and self:unitPosition(self.speaker)
+  if search then
+    self.sinceSearch, self.others = 0, {}
+    if position then
+      self:eachUnit(function(u)
+        local near = u ~= self.speaker and m.readU8(u + self.at.unit.kind) >> 5 == PERSON and self:unitPosition(u)
+        local model = near and vec.distance(near, position) < NEARBY and self:unitModel(u)
+        if model then self.others[#self.others + 1] = { position = near, model = model } end
+      end)
+    end
+  end
+  if not position then return nil end
+  local model = self:unitModel(self.speaker)
+  local height, radius = self:sizeOf(model)
+  local eyes = self:eyesOf(model)
+  return { id = self.speaker, kind = m.readU8(self.speaker + self.at.unit.kind) >> 5, position = position,
+           height = height, eyes = eyes, face = self:faceOf(model, position, eyes), radius = radius,
+           facing = self:unitFacing(self.speaker), others = self.others }
 end
 
 function M:castStateOf(actor)

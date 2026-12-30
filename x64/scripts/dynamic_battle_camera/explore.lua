@@ -5,6 +5,7 @@ local vec = require("dynamic_battle_camera.vec")
 local follow = require("dynamic_battle_camera.follow")
 local spring = require("dynamic_battle_camera.spring")
 local veil = require("dynamic_battle_camera.veil")
+local slope = require("dynamic_battle_camera.slope")
 
 local M = {}
 M.__index = M
@@ -26,6 +27,7 @@ local PATIENCE_SECONDS, RETURN_SECONDS = 0.5, 4  -- before changing shoulder, an
 local MOST_LIFT = 1.4            -- metres up at most to see over followers
 local SEE = 0.6                  -- metres above the leader's feet: what a follower's head should stay below in the picture
 local LIFT_SECONDS, LOWER_SECONDS, LOWER_WAIT = 0.5, 1.2, 1.5  -- time constants, and how long the way is clear before going down
+local GROUND_SECONDS = 0.6       -- time constant for following the slope of the ground
 local WIDE = 0.75                -- edge of the picture, as the tangent to the side
 local HEAD, NEXT_TO = 1.7, 0.8   -- a follower's usual height, and metres in front of the leader where they stop counting
 
@@ -36,6 +38,7 @@ function M.new() return setmetatable({}, M):reset() end
 function M:reset()
   self.weight, self.out, self.outSpeed, self.wanted, self.waited = nil, 1, 0, 1, 0
   self.arrived, self.calm, self.lift, self.liftSpeed, self.lifted, self.clear = true, 0, nil, 0, 0, 0
+  self.path, self.ground, self.groundSpeed = nil, { x = 0, z = 0 }, { x = 0, z = 0 }
   self.side, self.at, self.sideSpeed, self.cramped, self.free = 1, 1, 0, 0, 0  -- 1 looks over the right shoulder
   return self
 end
@@ -59,6 +62,19 @@ function M:update(on, speed, dt)
 end
 
 function M:slowness() return self.calm < CALM_SECONDS and CALM or 1 end
+
+-- Follows how steep the ground is, from the leader's own path and the party around them. The snapshot may be nil.
+function M:feel(pivot, snapshot, dt)
+  local feet = vec.sub(pivot, vec.new(0, follow.FOCUS, 0))
+  self.path = slope.walk(self.path, feet)
+  local wanted = slope.of(snapshot, self.path, feet)
+  for _, axis in ipairs({ "x", "z" }) do
+    self.ground[axis], self.groundSpeed[axis] = spring(self.ground[axis], self.groundSpeed[axis], wanted[axis], dt, GROUND_SECONDS)
+  end
+end
+
+-- Up or down for the slope, for a camera `offset` away from the leader.
+local function rise(self, offset) return slope.lift(self.ground, offset, vec.new(0, 0, 0)) end
 
 -- From the game's camera to the one over the shoulder. `side` is 1 for the right shoulder, -1 for the left one.
 local function shiftFor(self, heading, fov, near, side)
@@ -94,7 +110,8 @@ function M:seeOver(pivot, heading, fov, near, snapshot, dt)
   local wanted = 0
   if snapshot and heading then
     local shift, offset = shiftFor(self, heading, fov, near, self.at)
-    wanted = liftOver(vec.add(pivot, vec.add(offset, shift)), snapshot)
+    local away = vec.add(offset, shift)
+    wanted = liftOver(vec.add(pivot, vec.new(away.x, away.y + rise(self, away), away.z)), snapshot)
   end
   if not self.lift then
     if snapshot then self.lift, self.liftSpeed, self.lifted, self.clear = wanted, 0, wanted, 0 end
@@ -110,7 +127,8 @@ end
 function M:shoulder(heading, fov, near)
   if not heading or not self.weight or self.weight == 0 then return nil end
   local weight = self.weight * self.weight * (3 - 2 * self.weight)
-  return { shift = vec.scale((shiftFor(self, heading, fov, near, self.at)), weight), lift = (self.lift or 0) * weight, weight = weight }
+  local shift, offset = shiftFor(self, heading, fov, near, self.at)
+  return { shift = vec.scale(shift, weight), lift = ((self.lift or 0) + rise(self, vec.add(offset, shift))) * weight, weight = weight }
 end
 
 -- Where the camera would stand over the right and over the left shoulder, for the scout to check.
@@ -118,7 +136,8 @@ function M:places(pivot, heading, fov, near)
   local list = {}
   for i, side in ipairs({ 1, -1 }) do
     local shift, offset = shiftFor(self, heading, fov, near, side)
-    list[i] = { angle = side, eye = vec.add(pivot, vec.add(offset, shift)) }
+    local away = vec.add(offset, shift)
+    list[i] = { angle = side, eye = vec.add(pivot, vec.new(away.x, away.y + rise(self, away), away.z)) }
   end
   return list
 end

@@ -1,7 +1,8 @@
 -- Finds room for the camera. Tries places around the leader with the game's wall check, one after the
 -- other, and moves a shot to an open one when a wall leaves it no room.
 --   place = { angle = degrees from straight behind the leader, eye = position,
---             shows = how much of the pair is in the picture from an eye, 0 to 1 (optional) }
+--             shows = how much of the pair is in the picture from an eye, 0 to 1 (optional),
+--             cost = metres of room it takes to make up for what else speaks against it (optional), wide = passed on }
 local vec = require("dynamic_battle_camera.vec")
 
 local M = {}
@@ -12,8 +13,11 @@ local ENOUGH = 3.4               -- metres between the leader and the camera tha
 local CRAMPED = 0.8              -- share of that below which the shot moves
 local PATIENCE_SECONDS = 0.5     -- a pillar passing by is no reason to move
 local SETTLE_SECONDS = 3         -- between two moves
+local BLOCKED, BLOCKED_SECONDS = 2, 4  -- a cost from which the shot moves sooner than that
 local CALM_SECONDS = 10         -- the same among many enemies or with a large one
-local TIGHT, ROOMY, TIGHT_SECONDS = 2.4, 3.2, 5  -- metres of room below which the shot goes up, above which it comes down, at least so long
+local TIGHT, ROOMY, TIGHT_SECONDS = 2.8, 3.4, 5  -- metres of room below which the shot goes up, above which it comes down, at least so long
+local ARRIVED_SECONDS = 1.5     -- after a move, before a wall counts: until then it may be one at the old place
+local PULLED_IN = 0.95           -- share of the way from the leader below which a wall counts as holding the camera
 local GAIN = 0.5                 -- metres a new place must add
 local MISS_COST = 4              -- metres it is worth to have the whole pair in the picture
 local CROSS_COST = 1.5           -- and staying on the same side in the opening of a fight, so that the leader does not cross the picture
@@ -69,7 +73,7 @@ end
 -- Metres of room at `angle`.
 function M:roomAt(angle) return self:between(self.room, angle) end
 
-local function worth(room, missing) return math.min(room, ENOUGH) - MISS_COST * missing end
+local function worth(room, missing, cost) return math.min(room, ENOUGH) - MISS_COST * missing - cost end
 
 -- Sets `shot.tight` while walls leave so little room that the camera had better look down.
 function M:watchRoom(shot, room, dt)
@@ -79,26 +83,39 @@ function M:watchRoom(shot, room, dt)
   elseif room > ROOMY and shot.tightFor >= TIGHT_SECONDS then shot.tight = nil end
 end
 
+-- Sets `shot.boxed` once a wall holds the camera, until the shot moves elsewhere: further back, the wall would only push it
+-- in more. `reach` is the share of the way from the leader that the camera gets.
+function M:watchReach(shot, reach)
+  if shot.boxed and shot.boxed ~= (shot.turn or 0) then shot.boxed = nil
+  elseif reach < PULLED_IN and shot.rest >= ARRIVED_SECONDS then shot.boxed = shot.turn or 0 end
+end
+
 -- Sets `shot.turn`, the angle to film from, when the shot has no room at `angle` or loses the enemy there.
 function M:place(shot, angle, dt)
   self.sinceMove = self.sinceMove + dt
   local room = self:roomAt(angle)
   self:watchRoom(shot, room, dt)
-  local now = room and worth(room, self:between(self.missing, angle))
+  local costs = {}
+  for i, place in ipairs(self.places) do costs[i] = place.cost or 0 end
+  local cost = room and self:between(costs, angle)
+  local now = room and worth(room, self:between(self.missing, angle), cost)
   if not now or now >= CRAMPED * ENOUGH then shot.cramped = 0; return end
   shot.cramped = (shot.cramped or 0) + dt
   local fresh = shot.age < 0.3
-  if not fresh and (shot.cramped < PATIENCE_SECONDS or self.sinceMove < ((shot.crowd or shot.calm) and CALM_SECONDS or SETTLE_SECONDS)) then return end
+  local calm = shot.crowd or shot.calm
+  local wait = calm and (cost >= BLOCKED and BLOCKED_SECONDS or CALM_SECONDS) or SETTLE_SECONDS
+  if not fresh and (shot.cramped < PATIENCE_SECONDS or self.sinceMove < wait) then return end
 
   local best, bestScore
   for i, place in ipairs(self.places) do
-    local free = worth(self.room[i] or 0, self.missing[i] or 0)
+    local free = worth(self.room[i] or 0, self.missing[i] or 0, costs[i])
     local turn = math.abs((place.angle - angle + 180) % 360 - 180)
     local crosses = shot.opening and place.angle * angle < 0
     local score = free - TURN_COST * turn - (crosses and CROSS_COST or 0)
     if free >= now + GAIN and (not best or score > bestScore) then best, bestScore = place, score end
   end
   if not best then return end
+  shot.wide = best.wide or nil
   shot.turn, shot.side, shot.rest, shot.cramped = best.angle, best.angle >= 0 and 1 or -1, 0, 0
   self.sinceMove = 0
 end

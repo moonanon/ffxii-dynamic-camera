@@ -1,9 +1,16 @@
-# FFXII: The Zodiac Age - Dynamic Camera
+# FFXII: The Zodiac Age - Immersive Camera Mod
 
 This is a work-in-progress camera mod for FINAL FANTASY XII THE ZODIAC AGE (PC). It changes both the overworld camera and
-the battle camera to be more reminiscent of Final Fantasy XIII.
-Outside battle, the camera follows your party leader over the shoulder. In battle, it moves between shots of your leader and the enemy.
-The way the camera moves in FFXIII's battles was studied, and its flow was recreated in FFXII as closely as was practical.
+the battle camera to be more reminiscent of Final Fantasy XIII and later games: when you talk to NPCs, outside battle and
+during battle.
+
+This started off as only a more dynamic battle camera, but has expanded to make the camera in the game feel more immersive
+and dynamic in general:
+
+- **Talking to NPCs:** the camera moves in behind your party leader's shoulder and shows who you're talking to.
+- **Exploration:** the camera follows your party leader over the shoulder.
+- **In battle:** it moves between shots of your leader and the enemy. The way the camera moves in FFXIII's battles was
+  studied, and its flow was recreated in FFXII as closely as was practical.
 
 | | |
 |---|---|
@@ -13,8 +20,8 @@ It's still a work in progress.
 
 ## In battle
 
-FFXII isn't FFXIII. Fights happen out on the open map, and many are over in seconds. A camera that never sits still would
-get tiring, so battles increasingly become more dynamic as a fight goes on:
+FFXII isn't FFXIII. Fights happen out on the open map and can be over in seconds. A camera that never sits still would get
+annoying, so the longer a battle goes on, the more it shifts into a battle scene:
 
 - **Start of a fight:** the camera moves slowly to the side, with your party leader on one half of the screen and the enemy on
   the other. It holds that shot for up to 9 seconds, so many small fights only need the one.
@@ -43,25 +50,37 @@ them in. It also pushes in briefly when an enemy takes a big hit.
 You can turn the camera yourself at any time. You have two views, Cinematic and Tactical, that you can toggle between
 with F8.
 
+On slopes, the camera goes up or down with the ground, in and outside battle.
+
 ## Outside battle
 
 In Cinematic View you get an over-the-shoulder camera, and in Tactical View the normal game camera. The
 over-the-shoulder camera moves in close when your leader stands still for a moment and pulls back when they run. It turns behind
 your leader when they run sideways or towards it, waits 3 seconds after you turn it yourself, and changes shoulder
 when a wall is in the way. It also rises a little to see over party members who run in front of it. Party members who
-cover your leader turn see-through, in battle too. Enemies do as well, except very large ones.
+cover your leader turn see-through, in battle too. Enemies do as well, except a very large one you are fighting.
+
+When you talk to someone, the camera moves in behind your leader's shoulder and shows who you're talking to. If there's
+a wall behind your leader, you get a close-up instead. Chocobos and other large creatures are shown whole. Scenes where the game moves the camera itself are left alone. Set
+`talk` to `false` to turn this off.
 
 | | |
 |---|---|
-| ![The camera pulls back as Larsa casts Cura, showing it heal the whole party](docs/shots/cura.webp)<br>Pulling back for Cura | ![The camera swings to a low side shot and closes in as Fran and Belias trade the last blows](docs/shots/finish.webp)<br>Finishing off a boss |
+| ![The camera moves in over Vaan's shoulder as he talks to a refugee](docs/shots/talk-refugee.webp)<br>Talking to someone | ![The camera moves in over Vaan's shoulder as he talks to a moogle](docs/shots/talk-moogle.webp)<br>Talking to a moogle |
+| ![The camera films a beach fight from the side as Penelo and the party run in](docs/shots/beach.webp)<br>Walking into a fight | ![The camera moves to the side as Penelo runs up to an enemy by a palm tree and hits it](docs/shots/side.webp)<br>Moving to the side as Penelo attacks |
+| ![The camera swings round behind Ashe as she fires at a skeleton](docs/shots/ashe-shot.webp)<br>Ashe taking a shot | ![The camera pulls back from Fran to show Larsa being healed](docs/shots/curaga.webp)<br>Pulling back to focus on Larsa as Fran heals him with Curaga |
+| ![The camera moves in as Penelo casts Cura, then pulls back to show it heal the whole party](docs/shots/cura.webp)<br>Moving in as Penelo casts Cura, then back to show everyone it heals | ![The camera swings to a low side shot and closes in as Fran and Belias trade the last blows](docs/shots/finish.webp)<br>Finishing off a boss |
 | ![The leader changes to Vaan and the camera swings round to him](docs/shots/leader-vaan.webp)<br>Switching leader to Vaan | ![The camera swings from one side of the fight to the other](docs/shots/swing.webp)<br>Swinging from one side to the other |
 | ![The camera low behind Fran, facing Tiamat](docs/shots/close.webp)<br>Close shot | ![A fight with several enemies seen from high up](docs/shots/tactical.webp)<br>Tactical View |
 
-## Optional: battle music
+## Companion mods
 
-[Battle Music](https://github.com/moonanon/ffxii-tza-battle-music) is a separate mod that goes well with this one. It
-fades the field song out when a normal fight starts, plays "Flash of Steel", and fades the field song back in after the fight.
-Neither mod needs the other.
+These are separate mods that go well with this one. None of them needs the others.
+
+- [Battle Music](https://github.com/moonanon/ffxii-tza-battle-music): takes cues from FFXVI, where battle music fades in and
+  out. It fades the field song out when a normal fight starts, plays "Flash of Steel", and fades the field song back in
+  after the fight.
+- [Battle Spacing](https://github.com/moonanon/ffxii-tza-battle-spacing): stops your party members and enemies from awkwardly clumping up.
 
 ## What it doesn't do
 
@@ -84,6 +103,8 @@ To hide the HP bars over characters' heads, use
 You need the Steam version of the game (1.0.4.0) and:
 - [FF12 External File Loader](https://www.nexusmods.com/finalfantasy12/mods/170)
 - [FF12 LUA Loader](https://www.nexusmods.com/finalfantasy12/mods/171) 1.9.8 or later
+
+The mod's files are still called `DynamicBattleCamera`, so older settings keep working.
 
 1. Download `DynamicBattleCamera-<version>.zip` from [Releases](../../releases).
 2. Extract it into the game folder (the one with `FFXII_TZA.vbf`), so the script lands at
@@ -154,6 +175,7 @@ Add any of these next to `preset`. They apply to every preset.
 | `explore` | true | true, false | Over-the-shoulder camera outside battle |
 | `exploreDistance` | 4.6 | 2 to 5.7 | How close that camera is when your leader stands still, in metres |
 | `playerFollow` | true | true, false | Turn that camera behind a leader who runs sideways or towards it, like Player Follow (Movement) in Final Fantasy XVI |
+| `talk` | true | true, false | Show whoever you talk to over the leader's shoulder, or close up where there is no room. Off in Tactical View |
 | `seeThrough` | true | true, false | Draw party members and enemies see-through while they cover your leader |
 | `presetKey` | "F8" | key name | Key that switches preset. "" turns it off |
 | `probe` | false | true, false | For debugging: logs battles without moving the camera |

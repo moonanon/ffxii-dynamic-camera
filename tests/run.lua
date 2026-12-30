@@ -15,6 +15,7 @@ local focus = require("dynamic_battle_camera.focus")
 local app = require("dynamic_battle_camera.app")
 local presets = require("dynamic_battle_camera.presets")
 local scout = require("dynamic_battle_camera.scout")
+local follow = require("dynamic_battle_camera.follow")
 local fake = require("fake_memory")
 
 local failed, passed, count = 0, 0, 0
@@ -755,6 +756,28 @@ local function giant(away, kind, side)
   drive(r, state, 10, true)
   return state.shown
 end
+
+-- The Croakadile measures 5.2 m each way.
+test("framing: up close to a large enemy the camera stands higher behind the leader, who stays off the edge", function()
+  local conf = settings.resolve({ preset = "cinematic" }, readPreset)
+  for _, away in ipairs({ 3, 4.5 }) do
+    for _, kind in ipairs({ "duel", "side", "party" }) do
+      for _, side in ipairs({ 1, -1 }) do
+        for _, room in ipairs({ 1, 0.5 }) do  -- 0.5: a wall takes half the way
+          local shot = { kind = kind, target = 9, side = side, age = 6, rest = 0, pan = 1, calm = true }
+          local enemy = { id = 9, position = vec.new(0, 0, -away), height = 5.2, radius = 2.6 }
+          local g = framing.compose(shot, { leader = { id = 1, position = vec.new(0, 0, 0) }, party = {}, enemies = { enemy } }, conf, 0.8)
+          local focus = vec.add(g.shift, vec.new(0, follow.FOCUS, 0))
+          local eye = vec.add(focus, vec.scale(follow.offset(g.yaw, g.tilt, g.back), room))
+          local pose, label = { position = eye, lookAt = g.aim(eye), fov = 0.8 * g.fov }, table.concat({ kind, side, away, room }, " ")
+          assert(math.abs(g.angle) <= 41 and g.tilt > 0.4, "low or beside: " .. label)
+          assert(math.abs(horizontal(pose, vec.new(0, 1, 0))) < 0.56, "leader at the edge: " .. label)
+          assert(math.abs(horizontal(pose, enemy.position)) < 0.56, "enemy at the edge: " .. label)
+        end
+      end
+    end
+  end
+end)
 
 test("rig: a giant is filmed from outside its body, with the leader in the picture", function()
   for _, away in ipairs({ 3.5, 5, 8, 12 }) do
@@ -1649,6 +1672,7 @@ test("director: comes back from a special shot before it cuts to the next", func
 end)
 
 test("app: random fights never raise an error or show a broken pose", function()
+  local speaker
   for seed = 1, 60 do
     math.randomseed(seed)
     local function chance(p) return math.random() < p end
@@ -1660,6 +1684,15 @@ test("app: random fights never raise an error or show a broken pose", function()
     local fakeObserver = {
       isPaused = function() return paused end, reset = function() end,
       leaderMember = function() return now % 40 < 30 and 1 or 2 end,
+      conversation = function()
+        if chance(0.02) then
+          speaker = chance(0.6) and { id = math.random(3), kind = chance(0.9) and 3 or 1, position = vec.new(math.random() * 8 - 4, 0, math.random() * 8 - 4),
+                                      height = chance(0.9) and math.random() * 4 or nil, facing = chance(0.7) and math.random() * 6 or nil,
+                                      eyes = chance(0.7) and math.random() * 3 or nil,
+                                      others = { { position = vec.new(math.random() * 4, 0, math.random() * 4), model = chance(0.5) and 5 or nil } } } or nil
+        end
+        return speaker
+      end,
       sample = function()
         if chance(0.01) then return nil, "not in the field" end
         if chance(0.01) then return nil, "leader unavailable" end
@@ -1697,7 +1730,8 @@ test("app: random fights never raise an error or show a broken pose", function()
       readFollow = function() return { yaw = follow.yaw, tilt = follow.tilt, input = chance(0.002) } end,
       steer = function(_, yaw, tilt) assert(yaw == yaw and tilt == tilt, "bad steering"); follow.yaw, follow.tilt = yaw, tilt end,
       blockedAt = function() return chance(0.05) and vec.add(all[1].position, vec.new(1, 1, 1)) or nil end,
-      probed = function() end,
+      probed = function() end, canZoom = seed % 2 == 0, drawnFov = function() return seed % 4 == 0 and 1.05 or nil end,
+      zoom = function(_, fov) assert(not fov or fov > 0.1 and fov < 2, "broken zoom, seed " .. seed) end,
       show = function(_, pose)
         shown = shown + 1
         assert(vec.isFiniteVec(pose.position) and vec.isFiniteVec(pose.lookAt) and vec.isFinite(pose.fov), "broken pose, seed " .. seed)
@@ -1848,12 +1882,13 @@ test("app: a long fight blurs, a short one never does, and the end or a cutscene
   local fighting, gameplay, at_focus = true, true, nil
   local yaw, tilt = 0, 0.3
   local watcher = { isPaused = function() end, leaderMember = function() return 1 end, reset = function() end,
+                    conversation = function() end,
                     sample = function() return battle(not fighting and peace or nil) end }
   local camera = { isFreeCameraOn = function() end, isGameplayCamera = function() return gameplay end, release = function() end,
                    readNative = function() return native(yaw, tilt) end, blockedAt = function() end, probed = function() end,
                    readFollow = function() return { yaw = yaw, tilt = tilt } end,
                    steer = function(_, y, t) yaw, tilt = y, t end, show = function() end,
-                   focusAt = function(_, distance) at_focus = distance end }
+                   focusAt = function(_, distance) at_focus = distance end, zoom = function() end, drawnFov = function() end }
   local mod = app.new(watcher, camera, settings.resolve({}), function() end, port)
   local function fNumber() return mem:getFloat(base + at.lens.fNumber) end
   local function run(seconds, check)
@@ -1883,8 +1918,10 @@ local function exploring(options, speed, seconds, check, answer)
     blockedAt = function() return answer and last and answer(last.pivot, last.wanted) or nil end,
     probed = function() return answer and last and last.probe and (answer(last.pivot, last.probe) or true) or last ~= nil end,
     show = function(_, pose) control.shown, last = pose, pose end, focusAt = function() end,
+    canZoom = true, drawnFov = function() return control.drawnFov end, zoom = function(_, fov) control.zoom = fov end,
   }
   local fakeObserver = { isPaused = function() return false end, reset = function() end, leaderMember = function() return control.member or 1 end,
+                         conversation = function() return control.speaker end,
                          sample = function() if not control.member then world.leader.position = place end; return world end }
   local mod = app.new(fakeObserver, port, settings.resolve(options), function() end)
   control.mod = mod
@@ -2039,12 +2076,12 @@ test("veil: fades one party member and brings them back, without a jump", functi
   run(1); eye = nil; eq(#run(1.5), 0)
 end)
 
-test("veil: an enemy in the way stays more solid than a party member, and a huge one all the way", function()
+test("veil: an enemy in the way stays more solid than a party member, and the leader's own huge one all the way", function()
   local s = battle(function(b) b.enemies = { actor(9, 0, 2, 1) }; b.enemies[1].model = 33 end)
   local function after(height)
     s.enemies[1].height = height
     local v, list = veil.new(), nil
-    for _ = 1, 120 do list = v:update(vec.new(0, 2, 5), s, nil, 1 / 60) end
+    for _ = 1, 120 do list = v:update(vec.new(0, 2, 5), s, nil, 1 / 60, 9) end
     return list
   end
   near(after(1.5)[1].opacity, 0.55, 0.02); eq(#after(6), 0)
@@ -2436,6 +2473,443 @@ test("explore: rises to see over a follower in the way, goes down again, and nev
     assert(level(vec.add(larsa.position, vec.new(0, 1.5, 0))) < level(vec.add(c.place, vec.new(0, 0.9, 0))), "still in the way")
     assert(onScreen(c.shown, vec.add(c.place, vec.new(0, 1, 0))))
     c.world.party[2] = nil; c.run(6, smooth); near(last, before, 0.05)
+  end
+end)
+
+local talk = require("dynamic_battle_camera.talk")
+local function person(x, z, height, more)
+  local p = { id = 77, kind = 3, position = vec.new(x, 0, z), height = height or 1.8, radius = 0.3, others = {} }
+  for k, v in pairs(more or {}) do p[k] = v end
+  return p
+end
+
+-- How far off the middle, as shares of half the picture's width, somebody `half` metres wide each way reaches.
+local function across(shot, at, half)
+  local view, to = vec.sub(shot.lookAt, shot.position), vec.sub(at, shot.position)
+  local off = (math.atan(to.x, to.z) - math.atan(view.x, view.z) + math.pi) % (2 * math.pi) - math.pi
+  local wide = math.asin(math.min(half / math.sqrt(to.x ^ 2 + to.z ^ 2), 1))
+  local edge = math.tan(shot.fov / 2) * 16 / 9
+  return math.tan(off - wide) / edge, math.tan(off + wide) / edge
+end
+
+local function film(who, room, from)
+  local t, leader, shot = talk.new(), vec.new(0, 0, 0), nil
+  t:reset()
+  for _ = 1, 240 do shot = t:update(who, leader, from or vec.new(1, 2, 5), 0.8, room or {}, 1 / 60) or shot end
+  return shot, t
+end
+local BOXED = { 0.5, 0.5 }  -- no room over either shoulder
+
+test("talk: over the leader's shoulder, who stands at one edge and never in front of the face", function()
+  for _, eyes in ipairs({ 0.69, 1.1, 1.6, 1.9 }) do
+    for _, apart in ipairs({ 0.8, 1, 1.5, 2, 3 }) do
+      for _, facing in ipairs({ false, 0, 1.5, -1.5, 3 }) do
+        for _, from in ipairs({ vec.new(3, 2, 4), vec.new(-3, 2, 4), vec.new(0.1, 2, -5) }) do
+          local shot, t = film(person(0, -apart, eyes / 0.85, { eyes = eyes, facing = facing or nil, fades = true }), nil, from)
+          local label = eyes .. " high, " .. apart .. " away, facing " .. tostring(facing)
+          eq(t.over, true)
+          local up = vertical(shot, shot.focus); assert(up > 0.15 and up < 0.5, "face at height " .. up .. ": " .. label)
+          local low, high = across(shot, shot.focus, 0.14)
+          assert(low > -0.55 and high < 0.55, "face at " .. low .. " to " .. high .. ": " .. label)
+          local a, b = across(shot, vec.new(0, 0, 0), 0.24)
+          assert(a > high or b < low, "the leader covers the face: " .. label)
+          assert(math.min(math.abs(a), math.abs(b)) < 0.95, "the leader is not in the picture: " .. label)
+          assert(math.max(math.abs(a), math.abs(b)) > (eyes == 1.9 and 0.4 or 0.6), "the leader stands in the middle: " .. label)
+          assert(shot.position.z > 0.3, "not behind the leader: " .. label)
+        end
+      end
+    end
+  end
+end)
+
+test("talk: without room behind the leader the face is large, above the text and beside the middle", function()
+  for _, height in ipairs({ 1, 1.4, 1.8, 2.2 }) do
+    for _, apart in ipairs({ 0.9, 1.5, 3 }) do
+      for _, facing in ipairs({ false, 0, 1.5, -1.5, 3 }) do
+        local leader = vec.new(0, 0, 0)
+        local shot, t = film(person(0, -apart, height, { facing = facing or nil, fades = true }), BOXED)
+        local label = height .. " " .. apart .. " " .. tostring(facing)
+        eq(t.over, false)
+        local up, aside = vertical(shot, shot.focus), horizontal(shot, shot.focus)
+        assert(up > 0.15 and up < 0.5, "face at height " .. up .. ": " .. label)
+        assert(math.abs(aside) > 0.1 and math.abs(aside) < 0.45, "face at side " .. aside .. ": " .. label)
+        local away = vec.distance(shot.position, shot.focus)
+        assert(away > 1.1 and away < 2.4, "away " .. away .. ": " .. label)
+        assert(math.sqrt(shot.position.x ^ 2 + shot.position.z ^ 2) > 0.35, "inside the leader: " .. label)
+        if not facing then
+          local to = vec.sub(leader, shot.position)
+          local view = vec.sub(shot.lookAt, shot.position)
+          local left = view.x * to.z - view.z * to.x  -- sign tells the side the leader is on
+          local face = vec.sub(shot.focus, shot.position)
+          assert(left * (view.x * face.z - view.z * face.x) < 0, "looks out of the picture: " .. label)
+        end
+      end
+    end
+  end
+end)
+
+test("talk: goes round somebody in the way and away from a wall, and leaves what is no person alone", function()
+  local leader = vec.new(0, 0, 0)
+  local function wanted(others, room) return select(2, film(person(0, -1.5, 1.8, { others = others }), room, vec.new(0.1, 2, 5))).wanted end
+  local first = wanted({}); assert(first <= 2)
+  local eye = talk.new():places(person(0, -1.5), leader, 0.8)[first].eye
+  local blocker = vec.lerp(eye, vec.new(0, 0, -1.5), 0.5)
+  eq(wanted({ { position = blocker } }), 3 - first)
+  local room = { 3, 3, 3, 3, 3, 3, 3, 3 }; room[first] = 0.8
+  eq(wanted({}, room), 3 - first)
+  assert(wanted({}, BOXED) > 2)
+  assert(talk.refuses(person(0, -1.5, 5), leader)); assert(talk.refuses(person(0, -9), leader))
+  eq(talk.refuses(person(0, -1.5), leader), nil)
+end)
+
+test("talk: goes from the shoulder to the close shot without a jerk when a wall turns up", function()
+  local t, last = talk.new(), nil; t:reset()
+  local who = person(0, -1.2, 1.8, { fades = true })
+  for i = 1, 480 do
+    local shot = t:update(who, vec.new(0, 0, 0), vec.new(1, 2, 5), 0.8, i > 240 and BOXED or {}, 1 / 60)
+    if shot and last then
+      assert(vec.distance(shot.position, last.position) < 0.06 and math.abs(shot.fov - last.fov) < 0.01, "jerks")
+    end
+    last = shot
+    if i == 240 then eq(t.over, true) end
+  end
+  eq(t.over, false)
+end)
+
+test("talk: glides to the speaker and back without a jump, with either camera outside battle", function()
+  for _, explore in ipairs({ true, false }) do
+    local c = exploring({ explore = explore }, function() return 0 end, 8)
+    local last = c.shown or native(0.7, 0.48, vec.new(0, 0, 0))
+    local function smooth(shown, own)
+      shown = shown or own
+      assert(vec.distance(shown.position, last.position) < 0.25, "jump of " .. vec.distance(shown.position, last.position))
+      last = shown
+    end
+    local home = last.position
+    c.speaker = person(-1, 1); c.run(0.1, smooth); eq(c.mod.talking, false)
+    c.run(2.5, smooth); eq(c.mod.talking, true)
+    assert(vec.distance(c.shown.position, vec.new(-1, 1.5, 1)) < 2.5, "not close")
+    c.speaker = nil; c.run(4, smooth); eq(c.mod.talking, false)
+    near(vec.distance(last.position, home), 0, 0.3)
+    if not explore then eq(c.shown, nil) end
+  end
+end)
+
+test("talk: switched off, for a thing or in a fight the camera stays as it is", function()
+  for _, case in ipairs({ { false }, { true, { kind = 1 } }, { true, { height = 6 } } }) do
+    local c = exploring({ talk = case[1] }, function() return 0 end, 2)
+    c.speaker = person(-1, 1, nil, case[2]); c.run(1); eq(c.mod.talking, false)
+  end
+  local c = exploring({ intro = false }, function() return 0 end, 2)
+  c.world.inCombat, c.world.enemies = true, { actor(9, 0, -5, 1) }; c.run(2)
+  c.speaker = person(-1, 1); c.run(1); eq(c.mod.talking, false)
+end)
+
+test("talk: aims at the face where it really is, and calmly when it moves", function()
+  local leader = vec.new(0, 0, 0)
+  local t = talk.new(); t:reset()
+  local seated = person(0, -1.2, 2, { eyes = 1.6, face = vec.new(0.1, 1.1, -1.3) })
+  local function step() return t:update(seated, leader, vec.new(0, 2, 5), 0.8, {}, 1 / 60) end
+  local shot; for _ = 1, 60 do shot = step() or shot end
+  near(vec.distance(shot.focus, seated.face), 0, 1e-3)
+  local last = shot.position
+  seated.face = vec.new(0.1, 1.6, -1.2)
+  for _ = 1, 180 do
+    shot = step(); assert(vec.distance(shot.position, last) < 0.03, "jerks"); last = shot.position
+  end
+  near(vec.distance(shot.focus, seated.face), 0, 0.01)
+  near(talk.new():places(person(0, -1.2, 3, { eyes = 1 }), leader, 0.8)[3].eye.y, 1 + 0.3 * 0.5, 1e-3)
+  eq(talk.refuses(person(0, -1.2, 3.5, { eyes = 2.4 }), leader), nil)
+  assert(talk.refuses(person(0, -1.2, 2, { eyes = 3 }), leader))
+end)
+
+test("talk: nobody is left in the foreground, whoever stands behind stays, and all come back", function()
+  for _, apart in ipairs({ 0.9, 1.1, 1.3, 2 }) do
+    local c = exploring({}, function() return 0 end, 2)
+    local shown = {}
+    c.mod.veilPort = { release = function() shown = {} end, show = function(_, list)
+      shown = {}; for _, e in ipairs(list) do shown[e.model] = e.opacity end
+    end }
+    c.speaker = person(0, -apart, 1.75, { eyes = 1.6, others = {
+      { position = vec.new(0, 0, 0), model = 1 }, { position = vec.new(0.2, 0, -apart - 1.5), model = 2 } } })
+    c.run(3)
+    eq(shown[1], nil)  -- the leader, whose shoulder it is
+    c.mod.scout.room[1], c.mod.scout.room[2] = 0.5, 0.5
+    c.mod.scout.step = function() return nil end
+    c.run(4); eq(c.mod.talk.over, false)
+    for _, other in ipairs(c.speaker.others) do
+      if talk.inFront(c.shown, c.mod.face, other.position) then assert((shown[other.model] or 1) < 0.01, "in the way at " .. apart) end
+    end
+    eq(shown[2], nil)
+    c.speaker = nil; c.run(2); eq(next(shown), nil)
+    c.mod:applySettings({ seeThrough = false }); c.speaker = person(0, -apart, 1.75, { others = { { position = vec.new(0, 0, 0), model = 1 } } })
+    c.run(2); eq(next(shown), nil)
+  end
+end)
+
+test("observer: finds a face on the moving skeleton, and nothing when the data does not fit", function()
+  local m = scene(); addModel(m, 0.5, 0.875, 0.5)
+  local o, model, data = at.models, 0x36000000 + 3 * at.models.stride, 0x37000000
+  local seen = observer.new(m:api(), at)
+  local feet = vec.new(5, 0, 0)
+  eq(seen:eyesOf(model), nil); eq(seen:faceOf(model, feet), nil)
+  m:putU16(data + o.skeleton, 0x400); m:putFloat(data + 0x400 + o.eyes + 4, 0.8); near(seen:eyesOf(model), 1.6)
+  m:putU16(data + o.points, 0x500); m:putU16(data + 0x500, 18); m:putFloat(data + 0x504, 0.15); m:putFloat(data + 0x508, -0.05)
+  eq(seen:faceOf(model, feet, 1.6), nil)
+  local group, list, entries, blocks, block, bones = 0x38000000, 0x38100000, 0x38200000, 0x38300000, 0x38400000, 0x38500000
+  m:putU32(model + o.group, group); m:putS32(model + o.number, 37); m:putU64(group + o.groupList, list)
+  m:putU64(list + o.entries, entries); m:putU64(list + o.blocks, blocks)
+  m:putU32(list + o.shift, 5); m:putU32(list + o.mask, 31); m:putU32(list + o.stride2, 0x200)
+  m:putU32(blocks + 32 + o.blockAddress, block)
+  local skeleton = block + 5 * 0x200
+  m:putU32(skeleton + o.bones, bones); m:putU16(skeleton + o.boneCount, 40)
+  local matrix = bones + 18 * o.boneSize + o.boneMatrix
+  m:putFloat(matrix + 4, 1); m:putFloat(matrix + 0x18, -1); m:putFloat(matrix + 0x20, 1)  -- the bone's first axis points up
+  m:putFloat(matrix + 0x30, 5.1); m:putFloat(matrix + 0x34, 1.4); m:putFloat(matrix + 0x38, 0.1)
+  local face = assert(seen:faceOf(model, feet, 1.6))
+  near(face.x, 5.1); near(face.y, 1.55); near(face.z, 0.15)
+  eq(seen:faceOf(model, vec.new(9, 0, 0), 1.6), nil)
+  m:putS32(entries + 16 * 37, -1); eq(seen:faceOf(model, feet, 1.6), nil); m:putS32(entries + 16 * 37, 0)
+  m:putU16(data + 0x500, 40); eq(seen:faceOf(model, feet, 1.6), nil)
+  m:putU16(data + 0x500, o.noBone); eq(seen:faceOf(model, feet, 1.6), nil)
+end)
+
+test("talk: a wall never ends up between the face and the camera", function()
+  local function wall(from, to)  -- at x = 0.6
+    if (from.x - 0.6) * (to.x - 0.6) >= 0 then return nil end
+    return vec.lerp(from, to, (0.6 - from.x) / (to.x - from.x) * 0.98)
+  end
+  local c = exploring({ explore = false }, function() return 0 end, 1, nil, wall)
+  c.speaker = person(0, -1.5); c.run(4)
+  assert(c.shown.position.x < 0.6, "behind the wall at " .. c.shown.position.x)
+end)
+
+test("observer: finds whom the player talks to and who stands near them", function()
+  local m = scene()
+  local t, unit = at.talk, UNITS + 0x200
+  local o = observer.new(m:api(), at)
+  eq(o:conversation(0.1), nil)
+  m:putU8(t.running, 1); eq(o:conversation(0.1), nil)          -- a script without anybody
+  m:putU8(unit + t.unitFlags, t.speaking)
+  local who = assert(o:conversation(0.5))
+  eq(who.id, unit); eq(who.kind, 3); near(who.position.x, 2)
+  m:putU8(unit + t.unitFlags, 0); eq(o:conversation(0.1), nil)
+  m:putU8(unit + t.unitFlags, t.speaking); m:putU8(t.running, 0); eq(o:conversation(0.5), nil)
+end)
+
+test("talk: tightens the lens even when another mod decides what the picture is drawn with, without a jump", function()
+  local c = exploring({}, function() return 0 end, 2)
+  c.drawnFov = math.rad(60); c.run(0.5); eq(c.zoom, nil)
+  local last = math.rad(60)
+  local function smooth() if c.zoom then assert(math.abs(c.zoom - last) < 0.03, "zoom jumps"); last = c.zoom end end
+  c.speaker = person(0, -1.2, 1.75, { eyes = 1.6 }); c.run(3, smooth)
+  assert(c.zoom > math.rad(28) and c.zoom <= math.rad(34.1), math.deg(c.zoom))
+  local face = c.mod.face
+  local drawn = { position = c.shown.position, lookAt = c.shown.lookAt, fov = c.zoom }
+  local tall = 2 * vec.distance(drawn.position, face) * math.tan(c.zoom / 2)
+  assert(tall > 1 and tall < 1.4, "shows " .. tall .. " m")
+  local up = vertical(drawn, face); assert(up > 0.3 and up < 0.45, up)
+  c.speaker = nil; c.run(3, smooth); eq(c.zoom, nil); near(last, math.rad(60), 0.03)
+end)
+
+test("camera port: draws with a zoom only where the game code is as expected", function()
+  local m = scene(); local api, symbols = m:api()
+  local port = cameraPort.new(api, at); port:install()
+  eq(port:zoom(0.6), false); eq(port:drawnFov(), nil)
+  m = scene(); m:putBytes(at.camera.zoomHook, at.camera.zoomOriginal); api, symbols = m:api()
+  port = cameraPort.new(api, at); port:install()
+  eq(port:zoom(0.6), true); near(m:getFloat(symbols.dbc_zoom), 0.6)
+  port:zoom(nil); eq(m:getFloat(symbols.dbc_zoom), 0)
+  m:putFloat(at.camera.drawnFov, 1.05); near(port:drawnFov(), 1.05)
+end)
+
+test("app: moving round to an angle that is no whole number does not stop the camera", function()
+  local c = exploring({ intro = false }, function() return 0 end, 2)
+  c.world.inCombat, c.world.enemies = true, { actor(9, 0, -5, 1) }; c.run(0.5)
+  c.mod.scout.place = function(_, shot) shot.turn = 33.7 end
+  c.run(1); near(c.mod.shot.turn, 33.7)
+end)
+
+test("veil: another large enemy in the way fades, and one the camera is in nearly vanishes", function()
+  local s = battle(function(b)
+    b.enemies = { actor(9, 0, -5, 1), actor(10, 0, 2.5, 1) }
+    b.enemies[2].model, b.enemies[2].height, b.enemies[2].radius = 33, 4.2, 1.1
+  end)
+  local function after(target)
+    local v, list = veil.new(), nil
+    for _ = 1, 120 do list = v:update(vec.new(0, 2, 5), s, nil, 1 / 60, target) end
+    return list
+  end
+  near(after(9)[1].opacity, 0.55, 0.02)
+  s.enemies[2].position = vec.new(0.3, 0, 5.4); near(after(9)[1].opacity, 0.12, 0.02)
+  s.enemies[2].position = vec.new(0, 0, 9); eq(#after(9), 0)
+  s.enemies[2].position = vec.new(0.3, 0, 5.4); eq(#after(10), 0)
+end)
+
+test("scout: leaves a place behind another large enemy, and goes far round a giant only when there is no room", function()
+  local function crowded(x, z) return battle(function(b)
+    b.enemies = { b.enemies[1], actor(10, x, z, 1) }; b.enemies[2].height, b.enemies[2].radius = 4.2, 1.1
+  end) end
+  local shot = { kind = "side", target = 9, side = 1, age = 5, rest = 5, pan = 1, calm = true }
+  local clear = framing.places(shot, crowded(50, 50), defaults)
+  for _, place in ipairs(clear) do eq(place.cost, 0) end
+  local at60 = clear[8].eye; eq(clear[8].angle, 60)
+  local s, places = scout.new(), framing.places(shot, crowded(at60.x, at60.z), defaults)
+  assert(places[8].cost >= 2, "not seen in the way"); eq(places[3].cost, 0)
+  s:aim(places); for i = 1, 10 do s.room[i], s.missing[i] = 5, 0 end
+  s:place(shot, 60, 0.1); eq(shot.turn, nil)
+  for _ = 1, 10 do s:place(shot, 60, 0.1) end
+  assert(shot.turn and shot.turn ~= 60, "stays behind it"); eq(shot.wide, nil)
+
+  local giant = battle(function(b) b.enemies = { b.enemies[1] }; b.enemies[1].position = vec.new(0, 0, -8); b.enemies[1].height, b.enemies[1].radius = 14, 7 end)
+  shot = { kind = "side", target = 9, side = 1, age = 5, rest = 5, pan = 1, calm = true }
+  local function room(near_, far)
+    s = scout.new(); s:aim(framing.places(shot, giant, defaults))
+    for i, place in ipairs(s.places) do s.room[i], s.missing[i] = math.abs(place.angle) > 60 and far or near_, 0 end
+    for _ = 1, 10 do s:place(shot, 40, 0.1) end
+  end
+  room(2.4, 3.4); eq(shot.turn, nil)
+  room(1, 3.4); eq(math.abs(shot.turn), 85); eq(shot.wide, true)
+  near(framing.compose(shot, giant, defaults).angle, shot.turn)
+end)
+
+test("framing: an ordinary fight opens wide and gets closer the longer it goes on", function()
+  local function nearest(build)
+    local least, most = math.huge, 0
+    for age = 1, 15, 0.25 do
+      local s = battle(function(b) b.enemies = { actor(9, 0, -2.2, 1) }; b.enemies[1].height, b.enemies[1].radius = 2.2, 1.75 end)
+      local shot = { kind = "side", target = 9, side = 1, age = age, rest = 0, pan = 1, build = build, near = build }
+      local g = framing.compose(shot, s, defaults, math.rad(45))
+      local centre = vec.add(vec.add(s.leader.position, g.shift), vec.new(0, follow.FOCUS, 0))
+      local eye = vec.lerp(vec.add(centre, follow.offset(g.yaw, g.tilt, g.back)), g.look, g.push)
+      local away = vec.distance(eye, vec.new(0, 1, 0))
+      least, most = math.min(least, away), math.max(most, away)
+    end
+    return least, most
+  end
+  local first, far = nearest(0); assert(first > 4.4 and far < 7, first .. " to " .. far)
+  local soon = nearest(0.61); assert(soon > 3.7, soon)
+  local late = nearest(1); assert(late < soon - 0.8, late)
+end)
+
+test("scout: tells a shot with a wall behind it, which then does not step back", function()
+  local s, shot = scout.new(), { kind = "side", target = 9, side = 1, age = 5, rest = 2, pan = 1 }
+  local function back() return framing.compose(shot, battle(function(b) b.enemies = { actor(9, 0, -2, 1) } end), defaults).back end
+  s:watchReach(shot, 1); eq(shot.boxed, nil); local free = back()
+  s:watchReach(shot, 0.8); assert(shot.boxed); assert(back() < free - 0.7); assert(back() >= -1e-6, "moves in")
+  s:watchReach(shot, 1); assert(shot.boxed, "goes to and fro"); shot.turn = 35; s:watchReach(shot, 1); eq(shot.boxed, nil)
+  shot.rest = 0.5; s:watchReach(shot, 0.8); eq(shot.boxed, nil)
+end)
+
+test("talk: people with large heads are filmed wider", function()
+  local function shown(height)
+    local shot = film(person(0, -0.7, height, { eyes = 1.5, fades = true }))
+    return 2 * vec.distance(shot.position, shot.focus) * math.tan(shot.fov / 2)
+  end
+  assert(shown(2) > 1.1, shown(2)); assert(shown(2) > shown(1.75) * 1.25)
+end)
+
+local slope = require("dynamic_battle_camera.slope")
+local function hill(gx, gz)
+  return function(b) for _, list in ipairs({ b.party, b.enemies }) do for _, a in ipairs(list) do
+    a.position = vec.new(a.position.x, gx * a.position.x + gz * a.position.z, a.position.z)
+  end end end
+end
+
+test("slope: found from where everybody stands, and not from a ledge or somebody who flies", function()
+  local s = battle(hill(0.1, 0.35)); local g = slope.of(s)
+  near(g.z, 0.35, 0.05); near(g.x, 0.1, 0.06)
+  g = slope.of(battle()); eq(g.x, 0); eq(g.z, 0)
+  s = battle(function(b) b.enemies[1].position = vec.new(0, 9, -5) end); g = slope.of(s); near(g.x, 0); near(g.z, 0)
+  s = battle(function(b) b.party = { b.party[1] }; b.enemies = {} end); near(slope.of(s).x, 0)
+  g = slope.of(battle(hill(0, 0.95))); assert(g.z <= 0.6 + 1e-6 and g.z > 0.5)
+end)
+
+test("slope: from uphill the camera stays as far above the ground as on flat ground, without a jump", function()
+  for _, steep in ipairs({ -0.4, -0.2, 0.2, 0.4 }) do
+    local function lowest(gz)
+      local c = exploring({ intro = false }, function() return 0 end, 2)
+      c.world.inCombat = true
+      c.world.party = { actor(1, 0, 0, 9), actor(2, -2, 2, 9), actor(3, 2, 2.5, 9) }; c.world.leader = c.world.party[1]
+      c.world.enemies = { actor(9, 0, -4, 1) }
+      hill(0, gz)(c.world)
+      local least, last, age = math.huge, nil, 0
+      c.run(40, function(shown)
+        age = age + 1
+        if not shown then return end
+        if last then assert(vec.distance(shown.position, last) < 0.3, "jumps") end
+        last = shown.position
+        if age > 240 then least = math.min(least, last.y - gz * last.z) end
+      end)
+      return least
+    end
+    local flat, sloped = lowest(0), lowest(steep)
+    assert(sloped > flat - 0.35, steep .. ": " .. sloped .. " m above the ground instead of " .. flat)
+  end
+end)
+
+test("slope: outside battle the camera rises going down and comes down part of the way going up, without a jump", function()
+  local function height(steep, party)
+    local c, last = exploring({}, function() return 4 end, 0.1), nil
+    if not party then c.mod.observer.sample = function() return nil, "no party" end end
+    c.cutTo(vec.new(0, 0, 0)); c.follow.yaw = math.pi
+    c.run(3)
+    c.run(12, function(shown)
+      local place = c.place
+      c.cutTo(vec.new(place.x, place.y + steep * 4 / 60, place.z))
+      if last then assert(vec.distance(shown.position, last) < 0.3, "jumps " .. vec.distance(shown.position, last)) end
+      last = shown.position
+    end)
+    local away = vec.sub(c.shown.position, c.place)
+    assert(away.z > 2, "not behind the leader")
+    return away.y, away.z
+  end
+  for _, party in ipairs({ true, false }) do
+    local flat = height(0, party)
+    local down, back = height(-0.35, party)
+    near(down - flat, 0.35 * back, 0.25)
+    local up, behind = height(0.35, party)
+    assert(up < flat - 0.3 and up > flat - 0.35 * behind, up .. " going up, " .. flat .. " on flat ground")
+  end
+end)
+
+test("talk: one the game films itself stays the game's until it is over", function()
+  for _, how in ipairs({ "camera", "led away", "zoom" }) do
+    local c = exploring({}, function() return 0 end, 4)
+    c.speaker = person(-1, 1); c.run(1.5); eq(c.mod.talking, true)
+    local own = c.mod.camera.readNative
+    if how == "camera" then c.gameplay = false
+    elseif how == "led away" then c.cutTo(vec.new(3, 0, 0))
+    else c.mod.camera.readNative = function() local n = own(); n.fov = n.fov * 0.7; return n end end
+    c.run(0.5); eq(c.mod.talking, false, how)
+    if how == "camera" then eq(c.shown, nil) end
+    c.gameplay, c.mod.camera.readNative = true, own
+    c.run(3); eq(c.mod.talking, false, how); eq(c.zoom, nil, how)
+    c.speaker = nil; c.run(1)
+    c.speaker = person(c.place.x - 1, 1); c.run(1.5); eq(c.mod.talking, true, how)
+  end
+end)
+
+test("talk: a chocobo is shown whole, from the side it looks to, with the leader in the picture", function()
+  for _, facing in ipairs({ math.pi / 2, -math.pi / 2, 0, 2.5 }) do
+    local who = person(0, -1.2, 3, { eyes = 2.2, radius = 1, facing = facing, fades = true })
+    local shot = film(who)
+    local function shown(x, y, z)
+      local ahead = vec.sub(shot.lookAt, shot.position); ahead = vec.scale(ahead, 1 / vec.length(ahead))
+      local right = vec.new(-ahead.z, 0, ahead.x); right = vec.scale(right, 1 / vec.length(right))
+      local up = vec.new(right.y * ahead.z - right.z * ahead.y, right.z * ahead.x - right.x * ahead.z, right.x * ahead.y - right.y * ahead.x)
+      local to = vec.sub(vec.new(x, y, z), shot.position)
+      local function dot(a, b) return a.x * b.x + a.y * b.y + a.z * b.z end
+      local far = dot(to, ahead) * math.tan(shot.fov / 2)
+      return dot(to, right) / far / (16 / 9), math.abs(dot(to, up)) / far
+    end
+    local x, y = shown(math.sin(facing), 2.4, -1.2 + math.cos(facing))
+    assert(math.abs(x) < 0.9 and y < 0.95, string.format("head at %.2f %.2f, looking to %.1f", x, y, facing))
+    x, y = shown(0, 1.6, 0); assert(math.abs(x) < 0.9 and y < 0.9, string.format("leader at %.2f %.2f", x, y))
+    if math.abs(facing) < 2 then
+      assert(math.sin(facing) * (shot.position.x) + math.cos(facing) * (shot.position.z + 1.2) > 0, "seen from behind")
+    end
+    assert(vec.distance(shot.position, vec.new(0, 1.5, 0)) > 1.5, "at the leader's head")
   end
 end)
 

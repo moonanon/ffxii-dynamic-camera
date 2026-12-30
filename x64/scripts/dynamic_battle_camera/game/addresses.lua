@@ -12,6 +12,9 @@ return {
     position = 0x90,
     lookAt = 0xA0,
     roll = 0xC4,
+    zoomHook = 0x00382374,        -- the field of view for this frame's picture is in xmm0
+    zoomOriginal = { 0xF3, 0x0F, 0x58, 0x05, 0x20, 0xBC, 0x76, 0x02 },
+    drawnFov = 0x02AED568,        -- the one it was drawn with, radians
   },
 
   -- The game's follow camera. Yaw is the direction from the leader to the camera (atan2(x, z), 0 to 2pi);
@@ -118,6 +121,14 @@ return {
   unit = { kind = 0x03, actor = 0x30, generation = 0x16, position = 0xB8, modelIndex = 0xC0,
            facing = { [1] = 0x38, [3] = 0xA8 } },  -- in the position's block, by kind; radians
 
+  -- A talk with a character, or using something on the map: both run as a script on that unit.
+  talk = {
+    running = 0x02099DE5,         -- u8, 1 meanwhile
+    target = 0x0209A2C0,          -- handle of whom the player would talk to now
+    unitFlags = 0x0B, speaking = 0x08,  -- on the unit whose script runs
+    classes = 5, mostUnits = 1024,
+  },
+
   -- The model a unit is drawn with. Its size is what the game's own 0x3E4DD0(model, axis) returns.
   models = {
     listPointer = 0x022C6F28,
@@ -130,5 +141,11 @@ return {
     baseScale = 0x160,            -- per axis
     axisScale = 0x260,            -- per axis
     scale = 0x26C,
+    skeleton = 0x04, eyes = 0x4C, -- in the description, u16: where the skeleton starts; in there: the eyes above the feet
+    points = 0x0C, noBone = 0xFFFF,  -- in the description, u16: where the named points start. The first is the face: u16 bone, float3 at +4
+    -- The moving skeleton, found the way the game's own 0x3E57D0 and 0x3710E0 do. Short addresses count from packBase.
+    group = 0x10, groupList = 0xD98, number = 0x18,
+    entries = 0x38, blocks = 0x10, blockAddress = 0x10, stride2 = 0x48, shift = 0x4C, mask = 0x50,
+    bones = 0x84, boneCount = 0x88, boneSize = 0x290, boneMatrix = 0x80, mostBones = 512,
   },
 }

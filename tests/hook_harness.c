@@ -1,5 +1,5 @@
 /* Runs the game's own camera function, with the mod's hook patched in, outside the game.
- * usage: hook_harness FFXII_TZA.exe stub.bin stub_base hook gameplay active poses reached swept probed probed_state focus */
+ * usage: hook_harness FFXII_TZA.exe stub.bin stub_base hook gameplay active poses reached swept probed probed_state focus zoom zoom_hook */
 #define _GNU_SOURCE
 #include <math.h>
 #include <signal.h>
@@ -87,14 +87,15 @@ static void check(const char *what, int ok) { printf("%s %s\n", ok ? "ok  " : "F
 static int near(float a, float b) { return fabsf(a - b) < 1e-3f; }
 
 int main(int c, char **v) {
-  if (c != 13) return 2;
+  if (c != 15) return 2;
   setvbuf(stdout, NULL, _IONBF, 0);
   struct sigaction sa = {.sa_sigaction = crashed, .sa_flags = SA_SIGINFO};
   sigaction(SIGSEGV, &sa, 0); sigaction(SIGILL, &sa, 0);
   long n, m; unsigned char *exe = slurp(v[1], &n), *stub = slurp(v[2], &m);
   uintptr_t base = 0x120000, sb = strtoul(v[3], 0, 16), hook = strtoul(v[4], 0, 16);
   uint32_t gameplay = strtoul(v[5], 0, 16), active = strtoul(v[6], 0, 16), poses = strtoul(v[7], 0, 16),
-           reached = strtoul(v[8], 0, 16), swept = strtoul(v[9], 0, 16), probed = strtoul(v[10], 0, 16), probed_state = strtoul(v[11], 0, 16), focus = strtoul(v[12], 0, 16);
+           reached = strtoul(v[8], 0, 16), swept = strtoul(v[9], 0, 16), probed = strtoul(v[10], 0, 16), probed_state = strtoul(v[11], 0, 16), focus = strtoul(v[12], 0, 16), zoom = strtoul(v[13], 0, 16);
+  uintptr_t zoom_hook = strtoul(v[14], 0, 16);
   uint32_t pe = *(uint32_t *)(exe + 0x3c), size = *(uint32_t *)(exe + pe + 24 + 56);
   map(base, (size + 0xfff) & ~0xfffu); map(sb, 0x10000);
   unsigned char *s = exe + pe + 24 + *(uint16_t *)(exe + pe + 20);
@@ -156,5 +157,16 @@ int main(int c, char **v) {
   uint32_t ev = 0x2097300 + 5 * 0x110; memcpy((void *)(uintptr_t)ev, (void *)(uintptr_t)SLOT, 0x110);
   F(ev + 0x20 + 0x98) = 77; RUN();
   check("a scripted camera passes through while active", near(F(RING + 0x98), 77) && U(gameplay) == 0);
+
+  /* The field of view arrives in xmm0, whoever put it there, and the game adds its own shake to it. */
+  static const unsigned char add[8] = {0xf3, 0x0f, 0x58, 0x05, 0x20, 0xbc, 0x76, 0x02};
+  check("the picture's field of view is where the zoom expects it", !memcmp((void *)0x382374, add, 8));
+  rel = zoom_hook - (0x382374 + 5); memcpy((void *)0x382375, &rel, 4); *(unsigned char *)0x382374 = 0xe9;
+  *(unsigned char *)0x38237c = 0xc3;
+  float (__attribute__((ms_abi)) *draw)(float) = (void *)0x382374;
+  F(0x2aedf9c) = 0.01f;
+  U(gameplay) = 1; F(zoom) = 0; check("without a zoom the field of view stays", near(draw(1.05f), 1.06f));
+  F(zoom) = 0.6f; check("a zoom replaces it and keeps the shake", near(draw(1.05f), 0.61f));
+  U(gameplay) = 0; check("a scripted camera is not zoomed", near(draw(1.05f), 1.06f));
   return bad;
 }

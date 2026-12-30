@@ -7,6 +7,8 @@
 -- would like to be. It has to run on the game's thread; the result is read back for the
 -- next frame. A second sweep does the same for a place the scout asks about.
 -- The game has just focused on the leader as seen from its own camera; `focusAt` replaces that distance.
+-- The Insurgent's Vision replaces the field of view later on, right before the picture is drawn. `zoom` sets it after
+-- that, and `drawnFov` tells what was really used.
 local vec = require("dynamic_battle_camera.vec")
 
 local M = {}
@@ -116,6 +118,17 @@ dbc_return:
   jmp 0x0025992D
 
   .align 0x10
+dbc_zoom_hook:
+  cmp dword ptr [dbc_gameplay],0x01
+  jne dbc_zoom_done
+  cmp dword ptr [dbc_zoom],0x00
+  je dbc_zoom_done
+  movss xmm0,[dbc_zoom]
+dbc_zoom_done:
+  addss xmm0,[0x02AEDF9C]
+  jmp 0x0038237C
+
+  .align 0x10
 dbc_camera:
   .dq ]] .. string.rep("0x00, ", 25) .. [[0x00
 dbc_poses:
@@ -134,12 +147,15 @@ dbc_probed_state:
   .dd 0x00
 dbc_focus:
   .dd 0x00
+dbc_zoom:
+  .dd 0x00
 ]]
 
 M.stub = STUB
 
 local SYMBOLS = { "dbc_hook", "dbc_poses", "dbc_active", "dbc_gameplay", "dbc_reached", "dbc_swept_state",
-                  "dbc_probed", "dbc_probed_state", "dbc_focus" }
+                  "dbc_probed", "dbc_probed_state", "dbc_focus", "dbc_zoom", "dbc_zoom_hook" }
+local LEAST_FOV, MOST_FOV = 0.2, 2.4  -- radians; anything else was read wrong
 
 function M.new(memory, addresses)
   return setmetatable({ memory = memory, at = addresses.camera, signature = addresses.signature,
@@ -179,6 +195,22 @@ function M:attach()
   if m.assemble("jmp %dbc_hook%\nnop 0x02", self.at.applyHook) == 0 then
     return false, "could not patch the camera hook"
   end
+  -- Optional: without it, talks are filmed with whatever lens the picture is drawn with.
+  self.canZoom = sameBytes(m, self.at.zoomHook, self.at.zoomOriginal)
+    and m.assemble("jmp %dbc_zoom_hook%\nnop 0x03", self.at.zoomHook) ~= 0
+  return true
+end
+
+-- The field of view of the last picture, or nil when it is not known.
+function M:drawnFov()
+  local fov = self.memory.readFloat(self.at.drawnFov)
+  return fov > LEAST_FOV and fov < MOST_FOV and fov or nil
+end
+
+-- Draws the gameplay camera with this field of view, or with the usual one for nil. Returns whether it can.
+function M:zoom(fov)
+  if not self.canZoom then return false end
+  self.memory.writeFloat(self.symbols.dbc_zoom, fov and vec.clamp(fov, LEAST_FOV, MOST_FOV) or 0)
   return true
 end
 

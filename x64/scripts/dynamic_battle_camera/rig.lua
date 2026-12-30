@@ -5,6 +5,7 @@
 local vec = require("dynamic_battle_camera.vec")
 local followShape = require("dynamic_battle_camera.follow")
 local spring = require("dynamic_battle_camera.spring")
+local slope = require("dynamic_battle_camera.slope")
 
 local M = {}
 M.__index = M
@@ -54,7 +55,7 @@ function M:reset()
   self.tiltSpeed = 0
   self.course, self.runTime, self.turned, self.turnSide = vec.new(0, 0, 0), 0, 0, nil
   self.reach, self.sent, self.punchAge, self.punchSize = 1, nil, nil, 0
-  self.reaim = { yaw = 0, pitch = 0 }
+  self.reaim, self.leaving = { yaw = 0, pitch = 0 }, false
   return self
 end
 
@@ -357,6 +358,18 @@ function M:explorePose(native, shoulder, dt, blocked)
   return self:clearWalls(self:applyGlide(pose, native.lookAt, dt), blocked, 0, dt)
 end
 
+-- The close shot of a talk, from talk.lua. The way there and back is a glide.
+function M:talkPose(shot, dt, blocked)
+  local pose = { position = shot.position, lookAt = shot.lookAt, fov = shot.fov }
+  return self:clearWalls(self:applyGlide(pose, shot.focus, dt), blocked, 0, dt)
+end
+
+function M:startTalk(native)
+  self.move = { from = self.shown or toOrbit(native, native.lookAt), t = 0, age = 0, turn = 0 }
+end
+
+function M:endTalk() self:glide(); self.leaving = self.move ~= nil end
+
 -- Metres to step back from `base` to stay out of the enemy's body. Unlike the rest of a shot this holds while the
 -- leader runs, which is when they get close to it.
 function M:stepOut(base, behind)
@@ -371,6 +384,10 @@ end
 function M:pose(native, engaged, dt, blocked, shoulder)
   local on = engaged and self.goal ~= nil
   self.weight = vec.clamp(self.weight + (on and dt / ENGAGE_SECONDS or -dt / LEAVE_SECONDS), 0, 1)
+  if self.weight == 0 and not shoulder and self.leaving and self.move then
+    return self:clearWalls(self:applyGlide({ position = native.position, lookAt = native.lookAt, fov = native.fov }, native.lookAt, dt), blocked, 0, dt)
+  end
+  self.leaving = false
   if self.weight == 0 and shoulder then
     self.lens = nil
     return self:explorePose(native, shoulder, dt, blocked)
@@ -388,7 +405,12 @@ function M:pose(native, engaged, dt, blocked, shoulder)
   local behind = vec.new(-forward.x, 0, -forward.z)
   local stepped = self.lens and self.lens.back * w / math.max(vec.length(behind), 1e-3) or 0
   local eye = vec.add(base, vec.scale(behind, stepped))
-  if self.lens then eye = vec.add(eye, vec.scale(self.lens.shift, w)) end
+  if self.lens then
+    eye = vec.add(eye, vec.scale(self.lens.shift, w))
+    local up = vec.new(0, slope.lift(self.lens.ground, eye, native.lookAt) * w, 0)
+    base, eye = vec.add(base, up), vec.add(eye, up)
+    forward = vec.sub(native.lookAt, base)
+  end
   local look = goal.track and goal.aim(eye) or goal.look  -- on the way back, only turn as far as keeps the leader in view
   local direction = limitTurn(forward, vec.sub(look, eye), goal.pan * ease)
   local distance = math.max(vec.length(vec.sub(look, eye)), MIN_EYE_DISTANCE)
@@ -397,8 +419,8 @@ function M:pose(native, engaged, dt, blocked, shoulder)
   local lens = self.lens
   if not lens then
     local still = vec.new(0, 0, 0)
-    lens = { pan = pan, push = 0, fov = 1, back = 0, shift = still,
-             speed = { pan = still, push = 0, fov = 0, back = 0, shift = still } }
+    lens = { pan = pan, push = 0, fov = 1, back = 0, shift = still, ground = still,
+             speed = { pan = still, push = 0, fov = 0, back = 0, shift = still, ground = still } }
     self.lens = lens
   end
   local pace, speed = goal.pace or goal.quick and QUICK or goal.gentle and GENTLE or 1, lens.speed
@@ -408,6 +430,8 @@ function M:pose(native, engaged, dt, blocked, shoulder)
   lens.push, speed.push = spring(lens.push, speed.push, math.min(goal.push * ease * distance, distance - MIN_EYE_DISTANCE), dt, turning)
   lens.fov, speed.fov = spring(lens.fov, speed.fov, goal.fov, dt, turning)
   lens.back, speed.back = spring(lens.back, speed.back, math.max(goal.back * ease, self:stepOut(base, behind)), dt, moving)
+  local ground = goal.ground or { x = 0, z = 0 }
+  lens.ground, speed.ground = springVec(lens.ground, speed.ground, { x = ground.x, y = 0, z = ground.z }, dt, moving)
   lens.shift, speed.shift = springVec(lens.shift, speed.shift, vec.scale(goal.shift, ease), dt, moving)
 
   local view = vec.add(vec.scale(forward, 1 / math.max(vec.length(forward), 1e-3)), vec.scale(lens.pan, w))

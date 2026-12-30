@@ -22,6 +22,7 @@ M.defaults = {
   explore = true,      -- the camera over the leader's shoulder outside battle
   exploreDistance = 4.6,  -- metres between it and a leader who stands still
   playerFollow = true, -- turn that camera behind a leader who runs across the picture or towards it
+  talk = true,         -- whoever the leader talks to, over the leader's shoulder
   seeThrough = true,   -- draw party members and enemies who cover the leader see-through
   presetKey = "F8",    -- key that switches to the next preset, "" for none
   probe = false,       -- log what the director would do and never move the camera
