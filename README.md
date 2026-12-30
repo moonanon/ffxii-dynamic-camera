@@ -148,6 +148,7 @@ Add any of these next to `preset`. They apply to every preset.
 | `punch` | true | true, false | Push in when the enemy takes a big hit |
 | `spells` | true | true, false | Move in while the leader casts, pull back for the leader's multi-target actions, and show targets who are out of frame |
 | `reactions` | true | true, false | React to party members in trouble, to a boss that is almost beaten and to a beaten target |
+| `weaponShots` | true | true, false | Film a leader with a bow, crossbow, gun or hand-bombs mostly from behind, and move in a little on one who fights up close |
 | `behind` | true | true, false | Go back behind the leader after a short fight |
 | `intro` | true | true, false | Sweep down when a fight with a large enemy starts |
 | `explore` | true | true, false | Over-the-shoulder camera outside battle |

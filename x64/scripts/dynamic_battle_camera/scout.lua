@@ -12,6 +12,8 @@ local ENOUGH = 3.4               -- metres between the leader and the camera tha
 local CRAMPED = 0.8              -- share of that below which the shot moves
 local PATIENCE_SECONDS = 0.5     -- a pillar passing by is no reason to move
 local SETTLE_SECONDS = 3         -- between two moves
+local CALM_SECONDS = 10         -- the same among many enemies or with a large one
+local TIGHT, ROOMY, TIGHT_SECONDS = 2.4, 3.2, 5  -- metres of room below which the shot goes up, above which it comes down, at least so long
 local GAIN = 0.5                 -- metres a new place must add
 local MISS_COST = 4              -- metres it is worth to have the whole pair in the picture
 local CROSS_COST = 1.5           -- and staying on the same side in the opening of a fight, so that the leader does not cross the picture
@@ -20,7 +22,7 @@ local TURN_COST = 0.008          -- metres a degree of turning is worth
 function M.new() return setmetatable({}, M):reset() end
 
 function M:reset()
-  self.places, self.room, self.index, self.frames, self.sinceMove = {}, {}, 1, 0, SETTLE_SECONDS
+  self.places, self.room, self.index, self.frames, self.sinceMove = {}, {}, 1, 0, CALM_SECONDS
   self.missing = {}
   return self
 end
@@ -69,15 +71,24 @@ function M:roomAt(angle) return self:between(self.room, angle) end
 
 local function worth(room, missing) return math.min(room, ENOUGH) - MISS_COST * missing end
 
+-- Sets `shot.tight` while walls leave so little room that the camera had better look down.
+function M:watchRoom(shot, room, dt)
+  shot.tightFor = shot.tight and (shot.tightFor or 0) + dt or 0
+  if not room then return end
+  if room < TIGHT then shot.tight = true
+  elseif room > ROOMY and shot.tightFor >= TIGHT_SECONDS then shot.tight = nil end
+end
+
 -- Sets `shot.turn`, the angle to film from, when the shot has no room at `angle` or loses the enemy there.
 function M:place(shot, angle, dt)
   self.sinceMove = self.sinceMove + dt
   local room = self:roomAt(angle)
+  self:watchRoom(shot, room, dt)
   local now = room and worth(room, self:between(self.missing, angle))
   if not now or now >= CRAMPED * ENOUGH then shot.cramped = 0; return end
   shot.cramped = (shot.cramped or 0) + dt
   local fresh = shot.age < 0.3
-  if not fresh and (shot.cramped < PATIENCE_SECONDS or self.sinceMove < SETTLE_SECONDS) then return end
+  if not fresh and (shot.cramped < PATIENCE_SECONDS or self.sinceMove < ((shot.crowd or shot.calm) and CALM_SECONDS or SETTLE_SECONDS)) then return end
 
   local best, bestScore
   for i, place in ipairs(self.places) do

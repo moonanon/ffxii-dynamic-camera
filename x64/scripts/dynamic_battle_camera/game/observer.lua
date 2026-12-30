@@ -6,6 +6,7 @@
 -- The leader also has `spell` = { area = metres, 0 for a single target, cost = MP } while their action is one,
 -- `facing` = the way they face in radians, `source`, where the game says the action came from, and `castState`,
 -- raw values as text while `spell` is there.
+-- It has `ranged` = whether their weapon shoots and `reach` = metres it reaches, both nil when not known.
 -- `enemies` holds only enemies engaged with the party.
 local vec = require("dynamic_battle_camera.vec")
 local areaActions = require("dynamic_battle_camera.game.area_actions")
@@ -136,7 +137,7 @@ end
 function M:actionRows()
   local m, l = self.memory, self.at.actions
   local list, base = m.readU64(l.descriptor), m.readU64(l.packBase)
-  if list == 0 or base == 0 or m.readU16(list + l.stride) ~= l.rowSize or m.readU16(list + l.count) <= l.lastSpell then
+  if list == 0 or m.readU16(list + l.stride) ~= l.rowSize or m.readU16(list + l.count) <= l.lastSpell then
     return nil
   end
   local rows = (base + m.readU32(list + l.rows)) & 0xFFFFFFFF
@@ -162,6 +163,19 @@ function M:spellOf(action)
   end
   local known = areaActions[action]
   return { area = known and known[1] or 0, cost = known and known[2] or 0, from = "backup" }
+end
+
+-- Whether a character's weapon is a ranged one, and how many metres it reaches; nil when not known.
+function M:weaponOf(record)
+  local m, l = self.memory, self.at.weapons
+  local list, index = m.readU64(l.descriptor), m.readU16(record + self.at.actors.recordWeapon) - l.first
+  if list == 0 or m.readU16(list + l.stride) ~= l.rowSize or index < 0 or index >= m.readU16(list + l.count) then return nil end
+  local rows = (m.readU64(self.at.actions.packBase) + m.readU32(list + l.rows)) & 0xFFFFFFFF
+  if rows < 0x10000 then return nil end
+  local row = rows + index * l.rowSize
+  local reach = m.readU8(row + l.reach)
+  if m.readU8(row + l.category) > l.lastCategory or reach == 0 then return nil end
+  return m.readU8(row + l.distance) == l.ranged, reach / 10
 end
 
 function M:facingOf(actor)
@@ -239,6 +253,7 @@ function M:sample(dt)
   end
   if not leader then return nil, "leader unavailable" end
   leader.spell, leader.facing = self:spellOf(leader.action), self:facingOf(leader.id)
+  leader.ranged, leader.reach = self:weaponOf(leader.record)
   leader.done = (m.readU32(leader.id + self.at.actors.progress) & 0x02) ~= 0
   if leader.spell then leader.castState = self:castStateOf(leader.id) end
   leader.source = m.readU64(leader.id + self.at.actors.actionSource)

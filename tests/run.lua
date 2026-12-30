@@ -1269,8 +1269,9 @@ test("rig: a multi-target spell pulls the camera back until everyone it reaches 
 end)
 
 -- Fills the scene's action list, with Cura aimed at the leader's ally. The rows only come out right in 32 bits.
-local function teachCura(m, area)
-  local l, list, base, rows = at.actions, 0x38000000, 0x39000000, 0x37000000
+local function teachCura(m, area, base)
+  local l, list, rows = at.actions, 0x38000000, 0x37000000
+  base = base or 0x39000000
   m:putU64(l.descriptor, list); m:putU64(l.packBase, base)
   m:putU16(list + l.count, 543); m:putU16(list + l.stride, l.rowSize); m:putU32(list + l.rows, (rows - base) & 0xFFFFFFFF)
   for action = 0, l.lastSpell do
@@ -1295,7 +1296,10 @@ test("observer: reads a spell's area and cost from the game's list, and falls ba
   m:putU16(POOL + at.actors.action, 4)
   local function spell() return observer.new(m:api(), at):sample(0.1).leader.spell end
   eq(spell().from, "backup"); eq(spell().area, 10); eq(spell().cost, 26)
-  teachCura(m, 12); eq(spell().from, "memory"); eq(spell().area, 12)
+  for _, base in ipairs({ 0x39000000, 0 }) do  -- in the game it is 0
+    m = scene(); m:putU16(POOL + at.actors.action, 4)
+    teachCura(m, 12, base); eq(spell().from, "memory"); eq(spell().area, 12)
+  end
   m:putU8(0x37000000 + 7 * at.actions.rowSize + at.actions.cost, 0); eq(spell().from, "backup")
   m:putU16(POOL + at.actors.action, 150); eq(spell().area, 0)
   m:putU16(POOL + at.actors.action, 111); eq(spell().area, 10); eq(spell().cost, 0)
@@ -1549,6 +1553,46 @@ local function crowdedFight(enemies)
   return math.deg(turned) / (total / 60), seen / total, shots
 end
 
+test("crowd: the camera goes up over many enemies and one shot runs on", function()
+  local conf = settings.resolve({ preset = "cinematic" }, readPreset)
+  local d = director.new(conf)
+  local enemies = {}
+  for i = 1, 7 do enemies[i] = { id = 10 + i, position = vec.new(5 * math.sin(i), 0, 4 + 3 * math.cos(i)), hp = 100, maxHp = 100, height = 2, radius = 0.6 } end
+  local leader = { id = 1, position = vec.new(0, 0, 0), action = 150, target = 11 }
+  local function snapshot(list) return { inCombat = true, leader = leader, party = { leader, { id = 2, position = vec.new(1, 0, -1) } }, enemies = list } end
+  local shot, kinds, last = nil, 0, nil
+  for i = 1, 600 do
+    shot = d:update(snapshot(enemies), 0.1)
+    if shot and i > 30 then
+      if last and shot.kind ~= last then kinds = kinds + 1 end
+      last = shot.kind
+    end
+  end
+  eq(kinds, 0); assert(shot.raise > 0.95, shot.raise); eq(d:showCast(), false)
+  local high = framing.compose(shot, snapshot(enemies), conf, 0.8)
+  assert(high.tilt > 0.7, high.tilt)
+  for _ = 1, 100 do shot = d:update(snapshot({ enemies[1] }), 0.1) end
+  assert(shot.raise < 0.05, shot.raise)
+end)
+
+test("large: the camera hardly drifts and does not move in on a spell", function()
+  local conf = settings.resolve({ preset = "cinematic" }, readPreset)
+  local d = director.new(conf)
+  local giant = { id = 11, position = vec.new(0, 0, 6), hp = 100, maxHp = 100, height = 5, radius = 2 }
+  local leader = { id = 1, position = vec.new(0, 0, 0), action = 150, target = 11 }
+  local list = { inCombat = true, leader = leader, party = { leader }, enemies = { giant } }
+  for _ = 1, 200 do d:update(list, 0.1) end
+  eq(d.shot.calm, true); eq(d:showCast(), false)
+end)
+
+test("scout: a shot with hardly any room goes up, and stays there for a while", function()
+  local s, shot = scout.new(), { age = 1 }
+  s:watchRoom(shot, 3, 0.1); eq(shot.tight, nil)
+  s:watchRoom(shot, 2, 0.1); eq(shot.tight, true)
+  for _ = 1, 20 do s:watchRoom(shot, 4, 0.1) end; eq(shot.tight, true)
+  for _ = 1, 40 do s:watchRoom(shot, 4, 0.1) end; eq(shot.tight, nil)
+end)
+
 test("crowd: among many enemies the camera turns little and still shows the leader and their target", function()
   local turned, seen, shots = crowdedFight(6)
   if os.getenv("SHOW") then print(string.format("crowd of 6: %.1f degrees a second, pair seen %.0f%%, %d shots", turned, 100 * seen, shots)) end
@@ -1635,6 +1679,7 @@ test("app: random fights never raise an error or show a broken pose", function()
           if copy.action == 4 or copy.action == 23 then copy.spell, copy.castState = { area = 8, cost = 16 }, tostring(math.random(3)) end
           if copy.action == 150 then copy.spell, copy.castState = { area = 0, cost = 0 }, "0" end
           copy.done = chance(0.3)
+          if (id + seed) % 3 > 0 and chance(0.98) then copy.ranged, copy.reach = (id + seed) % 3 == 1, (id + seed) % 3 == 1 and 10 or 1 end
           if id <= 4 then
             if a.hp > 0 then s.party[#s.party + 1] = copy else s.fallen[#s.fallen + 1] = copy end
           elseif a.hp > 0 and chance(0.85) and now % 100 < 85 then s.enemies[#s.enemies + 1] = copy end
@@ -2151,6 +2196,125 @@ test("reverse: stands behind the enemy, with both in the picture and the leader 
       assert(vec.distance(pose.position, vec.new(0, 1, -apart)) > 1.5, label .. ": inside the enemy")
     end
   end
+end)
+
+-- Puts the leader's enemy `apart` metres away and a weapon in their hand.
+local function armed(ranged, reach, apart, change)
+  return function(s)
+    s.leader.ranged, s.leader.reach = ranged, reach
+    s.enemies[1].position = vec.new(0, 0, -apart)
+    if change then change(s) end
+  end
+end
+
+test("weapon: read from the game's equipment, and unknown when it does not look right", function()
+  local l, list, rows, m = at.weapons, 0x3A000000, 0x3B000000, scene()
+  local record = at.save.party + at.save.records + at.actors.recordWeapon
+  local function weapon()
+    local leader = observer.new(m:api(), at):sample(0.1).leader
+    return leader.ranged, leader.reach
+  end
+  eq(weapon(), nil)
+  m:putU64(l.descriptor, list); m:putU16(list + l.count, 557); m:putU16(list + l.stride, l.rowSize); m:putU32(list + l.rows, rows)
+  local function row(index, category, reach, distance)
+    m:putU8(rows + index * l.rowSize + l.category, category); m:putU8(rows + index * l.rowSize + l.reach, reach)
+    m:putU8(rows + index * l.rowSize + l.distance, distance)
+  end
+  row(3, 7, 100, 2); row(4, 1, 10, 1); row(5, 18, 10, 2)
+  m:putU16(record, 0x1003); local ranged, reach = weapon(); eq(ranged, true); near(reach, 10)
+  m:putU16(record, 0x1004); ranged, reach = weapon(); eq(ranged, false); near(reach, 1)
+  for _, id in ipairs({ 0x1005, 0x1006, 0x1000 + 557, 3, 0xFFFF }) do m:putU16(record, id); eq(weapon(), nil) end
+  m:putU16(record, 0x1003); m:putU16(list + l.stride, 0x30); eq(weapon(), nil)
+end)
+
+test("weapon: a ranged leader is mostly filmed from behind, a melee or unknown one from the side", function()
+  local function time(change, options)
+    local d, spent, total = director.new(options or defaults), {}, 0
+    for _ = 1, 1800 do
+      local shot = d:update(battle(change), 0.1)
+      if shot then spent[shot.kind] = (spent[shot.kind] or 0) + 1; total = total + 1 end
+    end
+    return function(kind) return (spent[kind] or 0) / total end
+  end
+  local bow = time(armed(true, 10, 7))
+  assert(bow("duel") > 0.5, bow("duel")); assert(bow("side") > 0 and bow("side") < 0.25, bow("side"))
+  local far = time(armed(true, 10, 10))
+  eq(far("side"), 0); assert(far("reverse") > 0)
+  local alone = time(armed(true, 10, 10, function(s) table.remove(s.party, 2) end))
+  eq(alone("party"), 0); assert(alone("duel") > 0.5)
+  for _, other in ipairs({
+    time(armed(false, 1, 7)), time(armed(nil, nil, 7)), time(armed(true, 10, 7), settings.resolve({ weaponShots = false })),
+    time(armed(true, 10, 7, function(s) s.enemies[1].height = 6 end)),
+    time(armed(true, 10, 7, function(s) s.enemies[3] = actor(11, 2, -4, 1) end)),
+  }) do assert(other("side") > 0.5, other("side")) end
+end)
+
+test("weapon: another one counts from the next shot, not in the middle of one", function()
+  local d, ranged = director.new(defaults), false
+  local function run(seconds) local shot for _ = 1, seconds * 10 do shot = d:update(battle(armed(ranged, 10, 7)), 0.1) end return shot end
+  local first = run(3)
+  eq(first.kind, "side"); ranged = true
+  eq(run(3), first)
+  local kinds = {}
+  for _ = 1, 40 do kinds[run(1).kind] = true end
+  assert(kinds.duel)
+end)
+
+test("weapon: moves in on a melee leader at the enemy, slowly, only in a longer fight, and stays for a step back", function()
+  local d, apart = director.new(defaults), 1.5
+  local most, last = 0, 0
+  local function run(seconds, reach, ranged)
+    local shot
+    for _ = 1, seconds * 10 do
+      shot = d:update(battle(armed(ranged or false, reach or 1, apart)), 0.1)
+      local value = shot and shot.near or 0
+      if d.combatTime > 11 then most = math.max(most, math.abs(value - last)) end
+      last = value
+    end
+    return shot.near
+  end
+  eq(run(9.5), 0)
+  local early = run(5); assert(early > 0.3 and early < 0.6, early)
+  assert(run(40) > 0.9)
+  for _ = 1, 20 do apart = 3.4; assert(run(1) > 0.9); apart = 1.5; assert(run(1) > 0.9) end
+  apart = 7; assert(run(8) < 0.05)
+  assert(most < 0.08, most)
+  apart = 1.5; run(8); assert(run(8, 10, true) < 0.05)
+end)
+
+test("weapon: every shot keeps leader and enemy in the picture, at every range and strength", function()
+  for _, case in ipairs({ { true, 4 }, { true, 6 }, { true, 8 }, { true, 10 }, { true, 11 }, { false, 1.4 }, { false, 2.5 }, { false, 4.3 } }) do
+    local ranged, apart = case[1], case[2]
+    for _, kind in ipairs({ "duel", "side", "party", "reverse" }) do
+      for _, side in ipairs({ 1, -1 }) do
+        local allowed = kind ~= "reverse" or apart >= 2
+        if kind == "side" and ranged and apart > 8 then allowed = false end
+        if allowed then
+          local s, r, state = battle(armed(ranged, 10, apart)), rig.new(), { yaw = 1, tilt = 0.6 }
+          local shot = { kind = kind, target = 9, side = side, age = 0, rest = 0, pan = 1, ranged = ranged, build = 1, near = ranged and 0 or 1 }
+          for step = 0, 24 do
+            shot.age, shot.rest = step, step
+            r:aim(framing.compose(shot, s, defaults, 0.8)); drive(r, state, step == 0 and 6 or 1, true)
+            local a, b = horizontal(state.shown, vec.new(0, 1, 0)), horizontal(state.shown, vec.new(0, 1, -apart))
+            local label = string.format("%s %s %.1f m side %d at %d: %.2f %.2f", tostring(ranged), kind, apart, side, step, a, b)
+            assert(math.abs(a) < 0.95 and math.abs(b) < 0.95, label)
+            assert(vec.distance(state.shown.position, vec.new(0, 1, 0)) > 1.5, label .. ": in the leader")
+            assert(vec.distance(state.shown.position, vec.new(0, 1, -apart)) > 1.2, label .. ": in the enemy")
+          end
+        end
+      end
+    end
+  end
+end)
+
+test("weapon: the picture gets closer for a melee leader at the enemy and tighter for a ranged one far off", function()
+  local function goal(kind, ranged, apart, build, near)
+    return framing.compose({ kind = kind, target = 9, side = 1, age = 0, rest = 0, pan = 1, ranged = ranged, build = build, near = near },
+                           battle(armed(ranged, 10, apart)), defaults, 0.8)
+  end
+  near(goal("side", false, 1.5, 1, 1).push - goal("side", false, 1.5, 1, 0).push, 0.15)
+  near(goal("duel", true, 10, 1, 0).fov / goal("duel", true, 10, 0, 0).fov, 0.88)
+  near(goal("duel", true, 5, 1, 0).fov, goal("duel", true, 5, 0, 0).fov)
 end)
 
 -- Runs with the stick held at `stick` degrees from straight ahead, relative to the camera, as the game does it.

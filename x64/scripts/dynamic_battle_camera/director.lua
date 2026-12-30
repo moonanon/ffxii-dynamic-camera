@@ -1,6 +1,7 @@
 -- Decides which shot to show from battle snapshots. Never touches game memory.
 --   shot = { kind, target = enemy id, side = 1 | -1, age, rest = seconds since the last cut or
---            change of target, opening = the first of a fight, pan = 1 | -1, the way it pans first, turn = angle the scout moved it to }
+--            change of target, ranged = made for a leader with a ranged weapon, build = 0 to 1, how far special
+--            touches have built up, raise = 0 to 1, how far the camera goes up over a crowd or out of a tight spot, calm = with a large enemy: it hardly drifts, near = the same while a leader with a melee weapon is at their enemy, else 0, opening = the first of a fight, pan = 1 | -1, the way it pans first, turn = angle the scout moved it to }
 -- The leader and the enemy they fight are in every shot. Kinds: "duel" (from behind the leader), "side"
 -- (from the side, one on each half of the picture), "party" (from behind, with the allies) and "reverse" (from
 -- behind the enemy, with the leader facing the camera further away).
@@ -18,6 +19,7 @@ local FIRST_SECONDS = 9          -- longest for the first shot; most fights are 
 local MIN_SHOT_SECONDS = 3.0
 local SHORT = 0.35               -- the shots between the main ones are this much shorter
 local BEHIND, AROUND = { "duel", "party" }, { "duel", "side", "party", "side" }
+local RANGED = { "duel", "party", "duel", "side" }  -- a leader with a ranged weapon is mostly filmed from behind
 local HEAVY = 1.6                -- a hit this many times the usual one is a big one
 local PUNCH_COOLDOWN = 6
 local LONG_FIGHT_SECONDS = 10     -- special shots wait until a fight has lasted this long
@@ -27,10 +29,15 @@ local TROUBLE_SECONDS, FRONT_SECONDS = 3, 3.5
 local CLOSE_LEAST, CLOSE_FULL_SECONDS = 0.45, 45  -- how far to move in on a casting leader at first, and when all the way
 local REVERSE_SECONDS = 30       -- the view from behind the enemy waits until a fight has lasted this long
 local REVERSE_NEAR, REVERSE_FAR = 2, 8  -- metres between the leader and the enemy that suit it
+local RANGED_REVERSE_FAR, RANGED_SIDE_FAR = 11, 8  -- the same for one with a ranged weapon, and for their side shot
+local NEAR_SECONDS = 1.5          -- time constant of moving in on a melee leader at their enemy, and out again
+local LEADER_RADIUS, AT_ENEMY, GONE = 0.4, 0.5, 3  -- metres: this far beyond their reach a melee leader is at the enemy, until this far from it
 local RANK = { cast = -1, target = 0, party = 1, enemies = 1, ally = 2, front = 3, fallen = 4 }  -- what may take over from what
 local FINALE_HP, FINALE_PACE = 0.3, 0.55  -- share of HP left, and how much shorter shots get then
 local TOUGH_SECONDS = 30         -- an enemy of ordinary size counts as tough after this long
 local CROWD, CROWD_RANGE, CROWD_OVER = 3, 15, 1  -- this many enemies this near the leader make a crowd, until so few are left
+local RAISE_FROM, RAISE_FULL = 2, 6      -- the camera goes up over more enemies than this, all the way for this many
+local RAISE_TIGHT, RAISE_SECONDS = 0.7, 1.5  -- how far it goes up where walls leave no room, and the time constant of it
 local LOST_SECONDS = 0.8         -- wait for the leader's next target before choosing one for them
 local KILL_SECONDS = 0.35        -- stay on a beaten enemy this long when the next target is already known
 local WHIP_SECONDS = 3           -- the swing to the next enemy waits this long for the leader to stop running
@@ -44,7 +51,8 @@ function M:reset()
   self.shot, self.combatTime, self.quietTime, self.lostTime = nil, 0, 0, 0
   self.lastAction, self.leader, self.sinceWhip = nil, nil, WHIP_COOLDOWN
   self.step, self.usualHit, self.lastHp, self.sincePunch, self.punch = 1, nil, nil, PUNCH_COOLDOWN, false
-  self.crowd, self.reversed = false, false
+  self.crowd, self.reversed, self.atEnemy, self.nearness = false, false, false, 0
+  self.raise = 0
   return self
 end
 
@@ -56,7 +64,13 @@ function M:cut(kind, snapshot, target, hold)
   self.first = self.shot == nil
   self.shot, self.hold = { kind = kind, target = target, side = side, age = 0, rest = 0,
                            pan = self.shot and -self.shot.pan or 1, base = self.shot and self.shot.base,
-                           crowd = self.crowd, opening = self.first or nil }, hold
+                           crowd = self.crowd, ranged = self:isRanged(snapshot, target), build = self:build(), near = self.nearness * self:build(), opening = self.first or nil,
+                           raise = self.raise, tight = self.shot and self.shot.tight, calm = self:facesLarge(snapshot, target) }, hold
+end
+
+function M:facesLarge(snapshot, target)
+  for _, enemy in ipairs(snapshot.enemies) do if enemy.id == target then return framing.isLarge(enemy) end end
+  return false
 end
 
 -- Whether the fight is still too young for special shots. One with a large enemy never is.
@@ -84,9 +98,18 @@ end
 
 -- Moves in on the leader while they charge a spell, further the longer the fight has lasted. Returns whether it does.
 function M:showCast()
-  if self.shot and self.shot.kind == "reverse" then return false end  -- the leader is far away in that one
-  local build = vec.clamp((self.combatTime - LONG_FIGHT_SECONDS) / (CLOSE_FULL_SECONDS - LONG_FIGHT_SECONDS), 0, 1)
-  return self:interrupt({ group = "cast", left = CHARGE_SECONDS + 1, strength = vec.mix(CLOSE_LEAST, 1, build) })
+  -- The leader is far away in the shot from behind the enemy. Among many enemies or beside a large one there is no
+  -- room to move in.
+  if self.shot and (self.shot.kind == "reverse" or self.shot.crowd or self.shot.calm) then return false end
+  return self:interrupt({ group = "cast", left = CHARGE_SECONDS + 1, strength = self:strength() })
+end
+
+-- The same, and nothing at all while the fight is young.
+function M:build() return self.combatTime >= LONG_FIGHT_SECONDS and self:strength() or 0 end
+
+-- How strong an effect that builds up over a long fight is.
+function M:strength()
+  return vec.mix(CLOSE_LEAST, 1, vec.clamp((self.combatTime - LONG_FIGHT_SECONDS) / (CLOSE_FULL_SECONDS - LONG_FIGHT_SECONDS), 0, 1))
 end
 
 function M:endCast()
@@ -123,15 +146,48 @@ function M:isFinale(snapshot, target)
   return false
 end
 
-function M:order() return self.settings.side > 0 and AROUND or BEHIND end
+local function find(list, id)
+  for _, a in ipairs(list) do if a.id == id then return a end end
+end
+
+local function apart(a, b)
+  local x, z = a.position.x - b.position.x, a.position.z - b.position.z
+  return math.sqrt(x * x + z * z)
+end
+
+-- Whether the shots for a ranged weapon suit the fight. A crowd and a large enemy need their own.
+function M:isRanged(snapshot, target)
+  local enemy = find(snapshot.enemies, target)
+  return self.settings.weaponShots and self.settings.side > 0 and snapshot.leader.ranged == true and not self.crowd
+    and enemy ~= nil and not framing.isLarge(enemy)
+end
+
+-- Whether a leader with a melee weapon is at their enemy. A step back from it does not end that.
+function M:watchReach(snapshot, target, dt)
+  local leader, enemy = snapshot.leader, find(snapshot.enemies, target)
+  if self.settings.weaponShots and leader.ranged == false and enemy then
+    local gap, reach = apart(leader, enemy) - (enemy.radius or 0.5) - LEADER_RADIUS, leader.reach + AT_ENEMY
+    self.atEnemy = gap <= (self.atEnemy and math.max(GONE, reach) or reach)
+  else
+    self.atEnemy = false
+  end
+  self.nearness = vec.mix(self.nearness, self.atEnemy and 1 or 0, 1 - math.exp(-dt / NEAR_SECONDS))
+end
+
+function M:order(ranged) return ranged and RANGED or self.settings.side > 0 and AROUND or BEHIND end
+
+function M:mainKind(ranged) return self.settings.side > 0 and not ranged and "side" or "duel" end
 
 -- Notices when the leader is among many enemies. The camera then turns as little as it can.
-function M:watchCrowd(snapshot)
+function M:watchCrowd(snapshot, dt)
   local near = 0
   for _, enemy in ipairs(snapshot.enemies) do
     if vec.distance(enemy.position, snapshot.leader.position) <= CROWD_RANGE then near = near + 1 end
   end
   if near >= CROWD then self.crowd = true elseif near <= CROWD_OVER then self.crowd = false end
+  local up = self.crowd and vec.clamp((near - RAISE_FROM) / (RAISE_FULL - RAISE_FROM), 0, 1) or 0
+  if self.shot and self.shot.tight then up = math.max(up, RAISE_TIGHT) end
+  self.raise = vec.mix(self.raise, up, 1 - math.exp(-dt / RAISE_SECONDS))
 end
 
 -- Whether the enemy can be filmed from behind: late in a fight, and not one so large that it hides the leader.
@@ -139,25 +195,31 @@ function M:canReverse(snapshot, target)
   if self.settings.side == 0 or self.crowd or self.combatTime < REVERSE_SECONDS then return false end
   for _, enemy in ipairs(snapshot.enemies) do
     if enemy.id == target then
-      local apart = vec.distance(enemy.position, snapshot.leader.position)
-      return not framing.isLarge(enemy) and apart >= REVERSE_NEAR and apart <= REVERSE_FAR
+      local distance = vec.distance(enemy.position, snapshot.leader.position)
+      local far = self:isRanged(snapshot, target) and RANGED_REVERSE_FAR or REVERSE_FAR
+      return not framing.isLarge(enemy) and distance >= REVERSE_NEAR and distance <= far
     end
   end
   return false
 end
 
--- Moves on to the next kind of shot in the order; without allies there is no party shot, and in a crowd no close one.
+-- Moves on to the next kind of shot in the order; without allies there is no party shot, in a crowd no close one, and
+-- no side shot of a ranged leader far from the enemy.
 function M:advance(snapshot, target, allies)
-  local order = self:order()
-  repeat self.step = self.step % #order + 1 
-    local kind = order[self.step]
+  local ranged = self:isRanged(snapshot, target)
+  local order = self:order(ranged)
+  local tooFar = ranged and apart(snapshot.leader, find(snapshot.enemies, target)) > RANGED_SIDE_FAR
+  local kind
+  repeat
+    self.step = self.step % #order + 1
+    kind = order[self.step]
   until (allies or kind ~= "party") and not (self.crowd and self.settings.side > 0 and kind == "duel")
-  if order[self.step] == self.shot.kind then return end
-  local kind = order[self.step]
+    and not (tooFar and kind == "side")
   if kind == "duel" then  -- late in a fight, every other close shot is one from behind the enemy
     self.reversed = not self.reversed and self:canReverse(snapshot, target)
     if self.reversed then kind = "reverse" end
   end
+  if kind == self.shot.kind then return end
   self:cut(kind, snapshot, target, MIN_SHOT_SECONDS)
 end
 
@@ -195,10 +257,7 @@ function M:takePunch()
   return punch
 end
 
-local function has(list, id)
-  for _, a in ipairs(list) do if a.id == id then return true end end
-  return false
-end
+local function has(list, id) return find(list, id) ~= nil end
 
 -- The enemy the leader is fighting; between targets, the last one and then the nearest.
 function M:pickTarget(snapshot, dt, newLeader)
@@ -210,11 +269,16 @@ function M:pickTarget(snapshot, dt, newLeader)
   return wanted or framing.nearest(snapshot.leader, snapshot.enemies).id
 end
 
--- The leader's enemy is beaten and another is left: a fast swing into a new side shot of the next one.
+-- Cuts to a kind of shot and goes on from there in the order.
+function M:start(kind, snapshot, target, hold)
+  for i, name in ipairs(self:order(self:isRanged(snapshot, target))) do if name == kind then self.step = i; break end end
+  self:cut(kind, snapshot, target, hold)
+end
+
+-- The leader's enemy is beaten and another is left: a fast swing into a new main shot of the next one.
 function M:swingTo(snapshot, target)
   if self.settings.side > 0 then
-    for i, name in ipairs(self:order()) do if name == "side" then self.step = i; break end end
-    self:cut("side", snapshot, target, MIN_SHOT_SECONDS)
+    self:start(self:mainKind(self:isRanged(snapshot, target)), snapshot, target, MIN_SHOT_SECONDS)
     self.shot.side = framing.nearSide(snapshot, target, snapshot.cameraYaw) or self.shot.side
   end
   self.shot.whip, self.sinceWhip = WHIP_SECONDS, 0
@@ -243,21 +307,22 @@ function M:update(snapshot, dt)
     and leader.target ~= nil and has(snapshot.enemies, leader.target)
   self.lastAction = leader.action
   self:watchHits(snapshot, target, dt)
-  self:watchCrowd(snapshot)
+  self:watchCrowd(snapshot, dt)
+  self:watchReach(snapshot, target, dt)
 
   local shot = self.shot
   if not shot then
     if self.combatTime >= ENTER_SECONDS then
-      local kind = self.settings.side > 0 and "side" or allies and not self.settings.intro and "party" or "duel"
-      for i, name in ipairs(self:order()) do if name == kind then self.step = i; break end end
-      self:cut(kind, snapshot, target, OPENING_SECONDS)
+      local kind = self:mainKind(self:isRanged(snapshot, target))
+      if self.settings.side == 0 and allies and not self.settings.intro then kind = "party" end
+      self:start(kind, snapshot, target, OPENING_SECONDS)
     end
     return self.shot
   end
 
   self.sinceWhip = self.sinceWhip + dt
   if shot.whip then shot.whip = shot.whip > dt and shot.whip - dt or nil end
-  if self.settings.reactions and shot.target ~= target and not newLeader and not shot.spread
+  if self.settings.reactions and not self.crowd and shot.target ~= target and not newLeader and not shot.spread
     and not has(snapshot.enemies, shot.target) and self.sinceWhip >= WHIP_COOLDOWN then
     self:swingTo(snapshot, target)
     shot = self.shot
@@ -267,6 +332,8 @@ function M:update(snapshot, dt)
   if newLeader or shot.target ~= target then shot.turn = nil end
   if newLeader then shot.settle = MIN_SHOT_SECONDS end  -- let the camera get to them before the next shot
   shot.age, shot.target, shot.crowd = shot.age + dt, target, self.crowd
+  shot.build, shot.raise, shot.calm = self:build(), self.raise, self:facesLarge(snapshot, target)
+  shot.near = self.nearness * shot.build
   shot.finale = self:isFinale(snapshot, target)
   if shot.spread then
     shot.spread.left = shot.spread.left - dt
@@ -277,11 +344,15 @@ function M:update(snapshot, dt)
     shot.settle = shot.settle > dt and shot.settle - dt or nil
     if shot.settle then return shot end
   end
-  local main = shot.kind == (self.settings.side > 0 and "side" or "duel")
+  local main = shot.kind == self:mainKind(shot.ranged)
   local longest = math.max(self.hold, self.settings.shotSeconds * (main and 1 or SHORT))
   if shot.finale then longest = math.max(self.hold, longest * FINALE_PACE) end
   if self.first then longest = math.min(longest, FIRST_SECONDS) end
-  if shot.kind == "side" and self.settings.side == 0 then
+  -- Among many enemies one shot runs on; only a close one gives way.
+  local stays = self.crowd and (self.settings.side == 0 or shot.kind == "side" or shot.kind == "party") and (allies or shot.kind ~= "party")
+  if stays then
+    self.first = false
+  elseif shot.kind == "side" and self.settings.side == 0 then
     self.step = 1
     self:cut("duel", snapshot, target, MIN_SHOT_SECONDS)
   elseif shot.age >= longest or (shot.kind == "party" and ((acts and shot.age >= self.hold) or not allies)) then

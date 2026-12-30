@@ -174,6 +174,11 @@ function M:traceCast(leader, paid, dt)
   end
 end
 
+function M:logWeapon(leader)
+  local text = leader.ranged == nil and "unknown" or string.format("%s, reaches %.1f m", leader.ranged and "ranged" or "melee", leader.reach)
+  if text ~= self.weapon then self.weapon = text; self.log("leader's weapon: " .. text) end
+end
+
 -- After a short fight the player walks on at once, so the camera goes back behind the leader.
 function M:watchFacing(snapshot)
   local over = self.director:takeShortFightOver()
@@ -222,6 +227,7 @@ function M:sample()
   self.snapshot = snapshot
   if snapshot then 
     snapshot.cameraYaw = self.rig.heading and self.rig.heading.yaw
+    self:logWeapon(snapshot.leader)
     snapshot.viewSide = self.settings.explore and self.explore.side or nil
   end
   local before = self.shot

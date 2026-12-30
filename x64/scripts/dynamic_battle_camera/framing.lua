@@ -44,6 +44,9 @@ local SHOWN_HEIGHT = 6                 -- metres; the rest of a giant may leave 
 local BODY_SHARE = 0.6                 -- how much of the enemy's width has to fit
 local MAX_SHIFT = 4                    -- metres
 local SIDE_RANGE = 8                   -- farther apart than this, the side shot turns back behind the leader
+local RANGED_REVERSE = 11               -- the same for a ranged leader's shot from behind the enemy
+local RANGED_FROM, RANGED_FULL, RANGED_FOV = 6, 10, 0.88  -- metres from which the lens tightens on a ranged leader's enemy, and by how much
+local NEAR_PUSH = 0.15                 -- share of the way to move in on a melee leader who is at their enemy
 local ASPECT, SPREAD = 16 / 9, 0.7     -- share of the picture's width the pair may fill
 local TALL_PAN = 40
 local LEADER_RADIUS, ENEMY_RADIUS = 0.4, 0.5
@@ -64,6 +67,9 @@ local CLOSE_ROUND = 0.5                 -- how much of the way back behind the l
 local FACE, USUAL_HEIGHT = 0.83, 1.7    -- where to look, as a share of the leader's height
 local FINALE_FLOOR, FINALE_CEILING, FINALE_FOV = 0.6, 0.8, 0.9  -- lower and tighter when a tough enemy is almost beaten
 local CROWD_NEAR, CROWD_FAR = 20, 100  -- among many enemies, any angle from behind the leader between these will do
+local RAISED = 0.75                    -- height over a large crowd or in a tight spot
+local CROWD_SEEN, CROWD_BACK = 8, 4    -- metres: enemies this near the leader should fit, stepping back at most this far for it
+local CALM_SWAY = 0.35                 -- share of the usual pan with a large enemy; the slow move in and out stops
 local LEADER_EDGE = 0.8                -- share of half the picture's width the leader may stand from the middle
 
 local OPENING_ANGLE = 0.5              -- the first side shot of a fight starts this share of the way round
@@ -120,8 +126,10 @@ function M.side(snapshot, targetId, current)
 end
 
 local function heights(shot, settings)
-  if not shot.finale then return settings end
-  return setmetatable({ floor = settings.floor * FINALE_FLOOR, ceiling = settings.ceiling * FINALE_CEILING }, { __index = settings })
+  local raise = shot.raise or 0
+  if not shot.finale and raise == 0 then return settings end
+  local function height(own, finale) return vec.mix(shot.finale and own * finale or own, math.max(own, RAISED), raise) end
+  return setmetatable({ floor = height(settings.floor, FINALE_FLOOR), ceiling = height(settings.ceiling, FINALE_CEILING) }, { __index = settings })
 end
 
 local function heading(from, to) return math.atan(to.x - from.x, to.z - from.z) end
@@ -221,6 +229,22 @@ local function layout(shot, leader, target, settings, turn, angle, sway)
   local centre = vec.add(vec.add(leader, shift), vec.new(0, follow.FOCUS, 0))
   local function stand(back) return vec.add(centre, follow.offset(direction, tilt, back)) end
   return { yaw = yaw, tilt = tilt, shift = shift, stand = stand }
+end
+
+-- Metres to step back until the enemies around the leader fit from side to side.
+local function crowdBack(stand, snapshot, look, fov)
+  local half, back = halfPicture(fov) * SPREAD_EDGE, 0
+  local function fits(eye)
+    local ahead = heading(eye, look)
+    for _, enemy in ipairs(snapshot.enemies) do
+      if flat(enemy.position, snapshot.leader.position) <= CROWD_SEEN and math.abs(wrap(heading(eye, enemy.position) - ahead)) > half then
+        return false
+      end
+    end
+    return true
+  end
+  while back < CROWD_BACK and not fits(stand(back)) do back = back + BACK_STEP end
+  return back
 end
 
 -- Among many enemies: the angle that needs the least turning from where the camera already is, so that it does
@@ -430,7 +454,8 @@ function M.compose(shot, snapshot, settings, fov)
     if angle and angle ~= 0 then shot.side = angle > 0 and 1 or -1 end
   end
   if not angle and (shot.kind == "side" or shot.kind == "reverse") then
-    angle = shot.side * (s.angle or settings.side) * math.min(SIDE_RANGE / math.max(flat(target.position, leader), 1e-3), 1)
+    local range = shot.ranged and shot.kind == "reverse" and RANGED_REVERSE or SIDE_RANGE
+    angle = shot.side * (s.angle or settings.side) * math.min(range / math.max(flat(target.position, leader), 1e-3), 1)
     if shot.opening then
       local t = vec.clamp((shot.age - OPENING_WAIT) / OPENING_SECONDS, 0, 1)
       angle = angle * vec.mix(OPENING_ANGLE, 1, t * t * (3 - 2 * t))
@@ -441,7 +466,7 @@ function M.compose(shot, snapshot, settings, fov)
   end
   angle = nearGiant(angle, besideGiant(leader, target))
   local t = math.max(shot.rest - SWAY_DELAY, 0)
-  local sway = shot.pan * settings.sway * math.min(t / SWAY_RAMP, 1) * math.sin(2 * math.pi * t / SWAY_PERIOD)
+  local sway = shot.pan * settings.sway * (shot.calm and CALM_SWAY or 1) * math.min(t / SWAY_RAMP, 1) * math.sin(2 * math.pi * t / SWAY_PERIOD)
   local place = layout(shot, leader, target, settings, turn, angle, sway)
   if place.yaw then shot.yaw, shot.base = place.yaw, place.yaw - math.rad(sway) end
 
@@ -451,14 +476,21 @@ function M.compose(shot, snapshot, settings, fov)
   local share = vec.clamp(((target.height or 0) - LARGE) / (HUGE - LARGE), 0, 1)
   local spread, tall, lookHeight = fit(place.stand, leader, target, share, fov * lens)
   local back = math.max((s.centre or shot.crowd) and spread or 0, tall * share)
+  if shot.crowd then back = math.max(back, crowdBack(place.stand, snapshot, look, fov * lens)) end
   local body = bodyOf(target)
   local out = stepOut(body, place.stand(0), place.yaw or shot.yaw or 0)
   back = math.max(back, out)
   local dolly = settings.dolly * shot.pan * -math.sin(2 * math.pi * math.max(shot.age - DOLLY_DELAY, 0) / DOLLY_PERIOD)
+  if shot.calm or shot.crowd then dolly = 0 end
   if dolly < 0 and back > 0 then dolly = -dolly end  -- already as close as the pair allows
   local tallEye = place.stand(math.max(spread, tall * share, out))
   back = back + dolly
   local zoom, side = lens * vec.mix(tight, 1, share) * (shot.finale and FINALE_FOV or 1), shot.side
+  if shot.ranged and shot.kind == "duel" then
+    local far = vec.clamp((flat(leader, target.position) - RANGED_FROM) / (RANGED_FULL - RANGED_FROM), 0, 1)
+    zoom = zoom * vec.mix(1, RANGED_FOV, far * (shot.build or 0) * math.min(intensity, 1))
+  end
+  local moveIn = (shot.kind == "side" or shot.kind == "duel") and not shot.crowd and NEAR_PUSH * (shot.near or 0) or 0
   local limit = halfPicture(fov * zoom) * LEADER_EDGE
   local function aim(eye, heightEye)
     local to = look
@@ -474,7 +506,7 @@ function M.compose(shot, snapshot, settings, fov)
     angle = angle,
     look = aim(place.stand(back), tallEye),
     aim = aim,
-    push = s.push * intensity * (1 - share),
+    push = (s.push + moveIn) * intensity * (1 - share),
     fov = zoom,
     pan = math.rad(vec.mix(s.pan * intensity, TALL_PAN, share)),
     back = back,

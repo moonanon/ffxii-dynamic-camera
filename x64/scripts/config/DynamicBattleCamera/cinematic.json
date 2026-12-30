@@ -11,6 +11,7 @@
   "punch": true,
   "spells": true,
   "reactions": true,
+  "weaponShots": true,
   "behind": true,
   "intro": true,
   "explore": true,

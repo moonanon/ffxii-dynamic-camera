@@ -16,6 +16,7 @@ M.defaults = {
   punch = true,        -- a quick push in when the target takes a big hit
   spells = true,       -- pull back when a spell of the leader's that hits several targets goes off
   reactions = true,    -- show party members in trouble, and tighten the shots when a tough enemy is almost beaten
+  weaponShots = true,  -- film a leader with a ranged weapon from behind, and move in on one who fights up close
   behind = true,       -- go back behind the leader after a short fight
   intro = true,        -- open fights with large enemies with a sweep down
   explore = true,      -- the camera over the leader's shoulder outside battle

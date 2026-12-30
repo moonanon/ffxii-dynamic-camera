@@ -83,12 +83,13 @@ return {
     recordMaxHp = 0x24,
     recordHp = 0x48,
     recordMp = 0x4C,
+    recordWeapon = 0x50,          -- u16, number of the weapon in hand
     castState = { 0x700, 0xB88, 0xB8C, 0xBC4 },  -- logged during a cast, to learn when its charge ends
     recordSide = 0x05,            -- 1 for an enemy
   },
 
   -- The battle pack's action list. The descriptor holds the count, the row size and the offset of the
-  -- rows; the game adds that to the pack's base in 32 bits.
+  -- rows; the game adds that to a base in 32 bits. It never sets that base, so it is 0 and the offset an address.
   actions = {
     descriptor = 0x02EBF138,
     packBase = 0x01F83530,
@@ -98,6 +99,17 @@ return {
     lastSpell = 0x50,             -- magicks come first; only they cost MP
     attack = 0x96,                -- the plain attack
     last = 0xB5,                  -- items and technicks follow the magicks up to here; Quickenings come after
+  },
+
+  -- The battle pack's equipment, in a list like the one above.
+  weapons = {
+    descriptor = 0x02EBF0F8,
+    count = 0x04, stride = 0x08, rows = 0x0C,
+    rowSize = 0x34,
+    first = 0x1000,               -- number of the first row
+    category = 0x09, lastCategory = 17,  -- shields, armour and ammunition come after the weapons
+    reach = 0x18,                 -- tenths of a metre
+    distance = 0x25, ranged = 2,  -- how its user stands to the target; 2 for bows, crossbows, guns and hand-bombs
   },
 
   handles = { manager = 0x02098E10, stride = 0x288, gate = 0x02089340 },
