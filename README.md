@@ -81,6 +81,8 @@ These are separate mods that go well with this one. None of them needs the other
   out. It fades the field song out when a normal fight starts, plays "Flash of Steel", and fades the field song back in
   after the fight.
 - [Battle Spacing](https://github.com/moonanon/ffxii-tza-battle-spacing): stops your party members and enemies from awkwardly clumping up.
+- [Battle Queue](https://github.com/moonanon/ffxii-tza-battle-queue): lets you queue up commands for each party member in battle.
+- [Hybrid Job Titles](https://github.com/moonanon/ffxii-tza-job-combination-titles): shows one title for a character's two jobs.
 
 ## What it doesn't do
 

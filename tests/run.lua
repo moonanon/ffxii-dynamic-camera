@@ -1001,6 +1001,65 @@ test("app: with walls at the leader's back and side, the camera finds an open pl
   end
 end)
 
+test("rig: a wall that pushes the camera in opens the lens, and it closes again after", function()
+  local r, state = rig.new(), { yaw = hero().yaw, tilt = 0.24 }
+  r:aim(hero())
+  local function run(seconds, wall)
+    local pose
+    for _ = 1, seconds * 60 do
+      local n = native(state.yaw, state.tilt, state.at)
+      r:trackPlayer(n, { yaw = state.yaw, tilt = state.tilt }, 1 / 60)
+      local sent = r.sent
+      pose = r:pose(n, true, 1 / 60, wall and sent and vec.lerp(sent.pivot, sent.wanted, wall) or nil)
+    end
+    return pose
+  end
+  near(run(4).widen, 1, 0.01); assert(run(3, 0.4).widen > 1.3); near(run(4).widen, 1, 0.01)
+end)
+
+test("app: in a tight spot the lens another mod sets opens too, and is given back", function()
+  local shown = {}
+  local mod = setmetatable({ shot = {}, camera = { canZoom = true, drawnFov = function() return math.rad(60) end, zoom = function(_, fov) shown.fov = fov end },
+                             rig = {}, pose = { fov = math.rad(45) } }, app)
+  local function frame(widen)
+    local pose = { fov = math.rad(45), widen = widen }
+    mod:watchLens({ fov = math.rad(45) }); mod:openUp(pose); mod.pose = pose; mod:zoomFor(pose)
+    return math.deg(pose.fov)
+  end
+  near(frame(1), 45); eq(shown.fov, nil)
+  assert(frame(1.4) > 58); near(math.deg(shown.fov), 75, 0.1); frame(1.2); assert(math.deg(shown.fov) > 65)
+  near(frame(1), 45); eq(shown.fov, nil)
+  mod.camera.drawnFov = function() return mod.pose.fov end
+  frame(1); assert(frame(1.4) > 58); eq(shown.fov, nil)
+end)
+
+test("app: a corner beside the camera makes it step aside, away from it", function()
+  for _, side in ipairs({ 1, -1 }) do
+    local s = scout.new(); s:aim({ { angle = 15, eye = vec.new(0, 1, 4) }, { angle = 35, eye = vec.new(1, 1, 4) } })
+    local r = rig.new()
+    local eye, pivot = vec.new(0, 1, 4), vec.new(0, 1, 0)
+    local camera, answer = { eye = eye, right = r.rightOf(eye, pivot), free = 4 }, false
+    near(camera.right.x, 1)
+    for _ = 1, 60 do
+      local at = s:step(pivot, answer, camera)
+      answer = at.x * side < -0.3 and at.x * side > -0.7 and vec.lerp(pivot, at, 0.5) or true
+    end
+    eq(s:corner(), side)
+    for _ = 1, 60 do s:step(pivot, true, camera) end; eq(s:corner(), 0)
+  end
+end)
+
+test("app: squeezed against a wall while it shows a spell, the camera still looks for another place", function()
+  local s = scout.new()
+  s:aim({ { angle = 15, eye = vec.new(0, 0, 0) }, { angle = 85, eye = vec.new(0, 0, 0) } })
+  s.room, s.missing, s.sinceMove = { 1.6, 3.4 }, { 0, 0 }, 2
+  local function try(free)
+    local shot = { age = 5, rest = 5, calm = true, pan = 1, cramped = 1 }
+    s.sinceMove = 2; s:place(shot, 15, 0.1, free); return shot.turn
+  end
+  eq(try(3), nil); eq(try(1.6), 85)
+end)
+
 test("app: a fight with a large enemy opens with the sweep, waits for a running leader", function()
   local function facing(height, options)
     local m, mod, run, active = running(options or {})

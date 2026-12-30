@@ -42,6 +42,9 @@ local INTRO_SECONDS = 1.6
 local INTRO_LIFT, INTRO_WIDEN = 2.4, 1.2            -- metres up and out at the top of the sweep
 local MIN_REACH, REACH_SECONDS = 1.2, 0.5          -- metres from the leader a wall may push the camera in to, and the way back out
 local SNAP_SECONDS = 0.1         -- at the start of a move, while the picture is still where it was, the camera behind it may jump
+local WALL = 0.95                -- share of the way below which a wall counts as holding the camera
+local COMFORT, WIDEN, WIDEN_SECONDS = 3.4, 1.4, 0.4  -- metres from the leader below which a wall opens the lens, by how much at most
+local ASIDE, ASIDE_SECONDS = 0.5, 0.4  -- metres to the side to keep a corner next to the camera out of the picture
 local GLIDE_SECONDS, GLIDE_TURN_SECONDS = 0.9, 0.6  -- glide to a new leader, and extra for a half turn
 
 function M.new()
@@ -55,6 +58,7 @@ function M:reset()
   self.tiltSpeed = 0
   self.course, self.runTime, self.turned, self.turnSide = vec.new(0, 0, 0), 0, 0, nil
   self.reach, self.sent, self.punchAge, self.punchSize = 1, nil, nil, 0
+  self.widen, self.widenSpeed, self.aside, self.asideSpeed, self.corner = 1, 0, 0, 0, 0
   self.reaim, self.leaving = { yaw = 0, pitch = 0 }, false
   self.fresh, self.straight = false, false
   return self
@@ -65,6 +69,7 @@ function M:cut()
   self.weight, self.lens, self.move, self.shown, self.lastLook, self.speed = 0, nil, nil, nil, nil, 0
   self.course, self.runTime = vec.new(0, 0, 0), 0
   self.reach, self.sent = 1, nil
+  self.widen, self.widenSpeed, self.aside, self.asideSpeed, self.corner = 1, 0, 0, 0, 0
   self.fresh, self.straight = true, false
 end
 
@@ -220,9 +225,22 @@ local function keepInPicture(position, view, leader, fov)
   return vec.new(flat * math.sin(yaw), view.y, flat * math.cos(yaw))
 end
 
+-- To the right of somebody at `eye` who looks at `pivot`.
+function M.rightOf(eye, pivot)
+  local x, z = eye.x - pivot.x, eye.z - pivot.z
+  local far = math.max(math.sqrt(x * x + z * z), 1e-3)
+  return vec.new(z / far, 0, -x / far)
+end
+
+-- Metres from the pivot the camera gets before a wall, at the place it wants to be.
+function M:free() return self.sent and self.reach * vec.distance(self.sent.wanted, self.sent.pivot) end
+
 -- Pulls the pose in towards its pivot when a wall is in the way: at once, and gently back out.
 -- `blocked` is where the wall stopped the pose sent last.
 function M:clearWalls(pose, blocked, strength, dt)
+  self.eye = pose.position
+  self.aside, self.asideSpeed = spring(self.aside, self.asideSpeed, strength > 0 and self.corner * ASIDE or 0, dt, ASIDE_SECONDS)
+  if math.abs(self.aside) > 1e-3 then pose.position = vec.add(pose.position, vec.scale(M.rightOf(pose.position, pose.pivot), self.aside)) end
   local sent, allowed = self.sent, 1
   if blocked and sent then
     local way = math.max(vec.distance(sent.wanted, sent.pivot), MIN_REACH)
@@ -235,6 +253,9 @@ function M:clearWalls(pose, blocked, strength, dt)
   self:aimAgain(pose, strength, dt)
   local view = keepInPicture(pose.position, vec.sub(pose.lookAt, pose.position), pose.pivot, pose.fov)
   pose.lookAt = vec.add(pose.position, view)
+  local near = strength > 0 and self.reach < WALL and vec.distance(pose.position, pose.pivot) or COMFORT
+  self.widen, self.widenSpeed = spring(self.widen, self.widenSpeed, vec.clamp(COMFORT / math.max(near, 0.1), 1, WIDEN), dt, WIDEN_SECONDS)
+  pose.widen = self.widen
   self.sent = pose
   return pose
 end

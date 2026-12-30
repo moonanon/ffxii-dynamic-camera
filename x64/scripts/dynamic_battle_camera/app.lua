@@ -13,6 +13,7 @@ local trouble = require("dynamic_battle_camera.trouble")
 local veil = require("dynamic_battle_camera.veil")
 
 local TALK_OVER = 0.5            -- seconds without anybody speaking after which a talk has ended
+local OTHER_LENS = 0.05          -- radians between our field of view and the one drawn that mean another mod sets it
 local LED_AWAY, ZOOMED = 1, 0.1  -- metres and share by which the game's camera changes when a script moves it
 
 local M = {}
@@ -22,6 +23,9 @@ local SAMPLE_SECONDS = 0.1
 local MAX_STEP = 0.1
 local INTRO_WAIT_SECONDS = 2   -- a fight often starts on the run; sweep in once the leader stops, or not at all
 local ATTACK = 150             -- the plain attack's action number
+local SQUEEZED = 2.2           -- metres from the leader at which the camera looks for another place even while it shows something
+local TIGHT_LOG_SECONDS = 2    -- in a tight spot this long is worth a line in the log
+local MOST_FOV = math.rad(75)  -- widest the picture gets in a tight spot
 local LEADER_DOWN_SECONDS = 6  -- hold the shot this long for the player to pick a new leader
 
 -- `lens` and `veilPort` are optional; without them the picture is never blurred and everyone stays solid.
@@ -254,8 +258,12 @@ function M:sample()
       self:scoutFor("shot")
       self.scout:aim(framing.places(self.shot, snapshot, self.settings, self.fov))
       local before = self.shot.turn
-      if not self.shot.spread then self.scout:place(self.shot, goal.angle, elapsed) end
-      if self.shot.turn ~= before then self.log(string.format("no room, moving round to %.0f degrees", self.shot.turn)) end
+      local free = self.rig:free()
+      if not self.shot.spread or free and free < SQUEEZED then self.scout:place(self.shot, goal.angle, elapsed, free) end
+      if self.shot.turn ~= before then
+        self.log(string.format("no room, moving round to %.0f degrees; %.1f m free at %.0f degrees, %.1f m there", self.shot.turn, free or 0, goal.angle,
+                               self.scout:roomAt(self.shot.turn) or 0))
+      end
     end
   end
   self:report(reason)
@@ -333,18 +341,50 @@ end
 -- Other mods change the field of view after this one. The poses keep to the camera's own, and what the picture is
 -- drawn with follows in proportion while a talk is filmed.
 function M:watchLens(native)
-  if not self.zooming then self.drawn = self.camera:drawnFov() end
+  if not self.zooming then
+    self.drawn = self.camera:drawnFov()
+    self.replaced = self.drawn and self.pose and math.abs(self.drawn - self.pose.fov) > OTHER_LENS and self.drawn or nil
+  end
   self.lensRatio = self.camera.canZoom and self.drawn and self.drawn / native.fov or 1
 end
 
+-- Opens the lens in a tight spot, also when another mod sets the field of view.
+function M:openUp(pose)
+  local widen = pose.widen or 1
+  if not self.shot or widen < 1.005 then return end
+  local function wider(fov) return math.max(math.min(2 * math.atan(math.tan(fov / 2) * widen), MOST_FOV), fov) end
+  pose.fov = wider(pose.fov)
+  if self.replaced and self.camera.canZoom then pose.opened = wider(self.replaced) end
+end
+
+-- For the scout to feel for a corner beside the camera; only in a fight, and not while the picture moves to another leader.
+function M:cornerCheck(pose)
+  if not self.shot or self.rig.move or not pose.wanted then self.rig.corner = 0; return nil end
+  self.rig.corner = self.scout:corner()
+  return { eye = self.rig.eye, right = self.rig.rightOf(self.rig.eye, pose.pivot), free = self.rig:free() }
+end
+
+-- One line for each time the camera stays close to the leader because of a wall, with what keeps it there.
+function M:watchTight(pose, dt)
+  local free = self.shot and self.rig.reach < 0.95 and self.rig:free() or nil
+  self.tightFor = free and free < SQUEEZED and (self.tightFor or 0) + dt or 0
+  if self.tightFor >= TIGHT_LOG_SECONDS and self.tightFor - dt < TIGHT_LOG_SECONDS then
+    self.log(string.format("tight: %.1f m from the leader%s%s, shot %s", free, self.rig:isFree() and "" or ", the player turned the camera or runs",
+                           self.shot.spread and ", showing " .. self.shot.spread.group or "", self.shot.kind))
+  end
+end
+
 function M:zoomFor(pose)
-  self.zooming = pose ~= nil and (self.talking or self.zooming and self.rig.move ~= nil)
-  if self.zooming then pose.drawn = pose.fov * self.lensRatio end
+  local opened = pose ~= nil and pose.opened ~= nil
+  self.talkLens = pose ~= nil and (self.talking or self.talkLens and self.rig.move ~= nil)
+  self.zooming = opened or self.talkLens
+  if opened then pose.drawn = pose.opened
+  elseif self.zooming then pose.drawn = pose.fov * self.lensRatio end
   self.camera:zoom(self.zooming and pose.drawn or nil)
 end
 
 function M:dropZoom()
-  self.zooming = false
+  self.zooming, self.talkLens = false, false
   self.camera:zoom(nil)
 end
 
@@ -470,7 +510,9 @@ function M:frame(dt)
   end
   if pose then
     -- The checks start from the picture's pivot, which is the face only once the glide has arrived there.
-    pose.probe = (not close or not self.rig.move) and self.scout:step(close and close.focus or native.lookAt, self.camera:probed()) or nil
+    pose.probe = (not close or not self.rig.move) and self.scout:step(close and close.focus or native.lookAt, self.camera:probed(), self:cornerCheck(pose)) or nil
+    self:watchTight(pose, dt)
+    self:openUp(pose)
     self.pose = pose
     self:zoomFor(pose)
     self.camera:show(pose)

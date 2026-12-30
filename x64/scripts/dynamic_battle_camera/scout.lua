@@ -18,6 +18,9 @@ local CALM_SECONDS = 10         -- the same among many enemies or with a large o
 local TIGHT, ROOMY, TIGHT_SECONDS = 2.8, 3.4, 5  -- metres of room below which the shot goes up, above which it comes down, at least so long
 local ARRIVED_SECONDS = 1.5     -- after a move, before a wall counts: until then it may be one at the old place
 local PULLED_IN = 0.95           -- share of the way from the leader below which a wall counts as holding the camera
+local FEEL, CORNER = 0.6, 0.7    -- metres to either side of the camera to feel for a corner, and how much nearer than the camera it has to be
+local PLACES_PER_FEEL = 2
+local SQUEEZED, SQUEEZED_SECONDS = 2.2, 1.5  -- metres from the leader at which it moves without waiting for long
 local GAIN = 0.5                 -- metres a new place must add
 local MISS_COST = 4              -- metres it is worth to have the whole pair in the picture
 local CROSS_COST = 1.5           -- and staying on the same side in the opening of a fight, so that the leader does not cross the picture
@@ -27,7 +30,7 @@ function M.new() return setmetatable({}, M):reset() end
 
 function M:reset()
   self.places, self.room, self.index, self.frames, self.sinceMove = {}, {}, 1, 0, CALM_SECONDS
-  self.missing = {}
+  self.missing, self.side, self.sinceFeel, self.near = {}, 1, 0, {}
   return self
 end
 
@@ -38,22 +41,40 @@ function M:aim(places)
 end
 
 -- Call once per frame. `answer` is false when nothing was checked, true when the way was free, or where a
--- wall stopped it. Returns the next position to check from `pivot`, or nil.
-function M:step(pivot, answer)
+-- wall stopped it. Returns the next position to check from `pivot`, or nil. Now and then that is one beside `camera`
+-- = { eye, right, free = metres it gets from the pivot }, if given.
+function M:step(pivot, answer, camera)
   local place = self.places[self.index]
   if not place then return nil end
   if self.frames >= FRAMES_PER_PLACE and self.asked then
-    if answer then
-      self.room[self.index] = vec.distance(self.asked.pivot, answer == true and self.asked.eye or answer)
-      -- With the way free, the shot itself steps back until the pair fits.
-      self.missing[self.index] = answer ~= true and place.shows and 1 - place.shows(answer) or 0
+    if self.asked.side then
+      if answer then self.near[self.asked.side] = answer ~= true and vec.distance(self.asked.pivot, answer) < self.asked.free - CORNER end
+      self.side, self.sinceFeel, self.frames = -self.side, 0, 0
+    else
+      if answer then
+        self.room[self.index] = vec.distance(self.asked.pivot, answer == true and self.asked.eye or answer)
+        -- With the way free, the shot itself steps back until the pair fits.
+        self.missing[self.index] = answer ~= true and place.shows and 1 - place.shows(answer) or 0
+      end
+      self.index, self.frames, self.sinceFeel = self.index % #self.places + 1, 0, self.sinceFeel + 1
+      place = self.places[self.index]
     end
-    self.index, self.frames = self.index % #self.places + 1, 0
-    place = self.places[self.index]
   end
-  if self.frames == 0 then self.asked = { pivot = pivot, eye = place.eye } end
+  if self.frames == 0 then
+    if camera and camera.free and self.sinceFeel >= PLACES_PER_FEEL then
+      self.asked = { pivot = pivot, eye = vec.add(camera.eye, vec.scale(camera.right, self.side * FEEL)), side = self.side, free = camera.free }
+    else
+      self.asked = { pivot = pivot, eye = place.eye }
+    end
+  end
   self.frames = self.frames + 1
   return self.asked.eye
+end
+
+-- Which way to go to keep a corner out of the picture: 1 to the right, -1 to the left, 0 when there is none or one on both sides.
+function M:corner()
+  local left, right = self.near[-1], self.near[1]
+  return left and not right and 1 or right and not left and -1 or 0
 end
 
 -- The value of `list` at `angle`, from the places on both sides of it; nil until those were checked.
@@ -90,8 +111,9 @@ function M:watchReach(shot, reach)
   elseif reach < PULLED_IN and shot.rest >= ARRIVED_SECONDS then shot.boxed = shot.turn or 0 end
 end
 
--- Sets `shot.turn`, the angle to film from, when the shot has no room at `angle` or loses the enemy there.
-function M:place(shot, angle, dt)
+-- Sets `shot.turn`, the angle to film from, when the shot has no room at `angle` or loses the enemy there. `free`: how many
+-- metres the camera really gets.
+function M:place(shot, angle, dt, free)
   self.sinceMove = self.sinceMove + dt
   local room = self:roomAt(angle)
   self:watchRoom(shot, room, dt)
@@ -104,6 +126,7 @@ function M:place(shot, angle, dt)
   local fresh = shot.age < 0.3
   local calm = shot.crowd or shot.calm
   local wait = calm and (cost >= BLOCKED and BLOCKED_SECONDS or CALM_SECONDS) or SETTLE_SECONDS
+  if free and free < SQUEEZED and shot.rest >= ARRIVED_SECONDS then wait = SQUEEZED_SECONDS end
   if not fresh and (shot.cramped < PATIENCE_SECONDS or self.sinceMove < wait) then return end
 
   local best, bestScore
